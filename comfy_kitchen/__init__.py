@@ -9,9 +9,11 @@ _cuda_backend = None
 # Import backends to trigger auto-registration
 from .backends import ascend as _ascend_backend  # noqa: F401
 from .backends import eager as _eager_backend  # noqa: F401
+from .backends import tilelang as _tilelang_backend  # noqa: F401
 from .backends import triton as _triton_backend  # noqa: F401
 from .backends import xpu as _xpu_backend  # noqa: F401
 from .backends.eager.quantization import DTYPE_TO_CODE, clear_nvfp4_lut_cache
+from . import adapters
 from .exceptions import (
     BackendError,
     BackendNotFoundError,
@@ -21,7 +23,7 @@ from .exceptions import (
 from .flash_attention import flash_attention_decode
 from .flash_attention import is_available as flash_attention_decode_is_available
 from .flash_attention import flash_attention_decode_gqa, flash_attention_decode_gqa_is_available
-from .flash_attention import flash_attention_decode_step_merge
+from .flash_attention import flash_attention_decode_step_merge, flash_attention_decode_tree_merge
 from .float_utils import from_blocked, swap_nibbles, to_blocked
 from .gguf import dequantize_gguf, get_gguf_route_diagnostics
 from .gated_delta import deltanet_conv_step, gated_delta_decode_fused
@@ -70,7 +72,8 @@ if getattr(torch.version, "hip", None):
     # The HIP backend registers only on a supported AMD device (RDNA2/3/3.5/4),
     # and advertises only the ops that device can run; prefer it where it registers.
     if registry.is_available("hip"):
-        registry.set_priority(["hip", "cuda", "triton", "eager"])
+        registry.set_priority(["hip", "triton", "eager"])
+        _memmove_ = _hip_backend.memmove_
 else:
     registry.mark_unavailable("hip", "PyTorch ROCm/HIP runtime not available")
 
@@ -78,8 +81,10 @@ __all__ = [
     "__version__",
     # Normalization
     "adaln",
+    "rms_gated_residual",
     "fp16_conv3d",
     "group_norm_silu_pad3d",
+    "group_norm_stats3d",
     "rms_adaln",
     # Attention
     "PrequantizedInt8Attention",
@@ -91,6 +96,7 @@ __all__ = [
     "flash_attention_decode_gqa",
     "flash_attention_decode_gqa_is_available",
     "flash_attention_decode_step_merge",
+    "flash_attention_decode_tree_merge",
     "gated_delta_decode_fused",
     "deltanet_conv_step",
     "gated_delta_decode_is_available",
@@ -103,9 +109,12 @@ __all__ = [
     "flash_attention_decode_is_available",
     "na2d",
     "na3d",
+    "window_attention",
     "sol_attn",
     "sol_attn_chunked",
     "sol_attn_is_available",
+    "vsa2_attn",
+    "vsa2_attn_is_available",
     # Quantization / dequantization
     "quantize_per_tensor_fp8",
     "dequantize_per_tensor_fp8",
@@ -137,6 +146,8 @@ __all__ = [
     "gemv_awq_w4a16",
     "fp16_linear",
     "int8_linear",
+    "int8_linear_modulated",
+    "int8_linear_rms_modulated",
     "w4a8_int8_linear",
     # Positional encoding
     "apply_rope",
@@ -159,14 +170,18 @@ __all__ = [
     "delaunay3d",
     "mesh_bvh",
     "closest_point_on_mesh",
+    "closest_hit_on_mesh",
     "connected_components",
     "edge_collapse_checks",
     "min_cut",
+    # Weight adapters (LoRA, LoHa, LoKr, OFT, DoRA, IA3)
+    "adapters",
     # Utilities
     "swap_nibbles",
     "to_blocked",
     "from_blocked",
     "set_allocation_context",
+    "memmove",
     # Backend configuration
     "list_backends",
     "set_backend_priority",
@@ -187,6 +202,12 @@ __all__ = [
 # =============================================================================
 
 
+def _call_backend(name: str, kwargs: dict):
+    """Dispatch a thin public wrapper whose signature matches its backends."""
+    impl = registry.get_implementation(name, kwargs=kwargs)
+    return impl(**kwargs)
+
+
 def sol_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -201,6 +222,8 @@ def sol_attn(
     block_len: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     token_aug: int = 0,
+    q_offset: int = 0,
+    key_order_from: int | None = None,
 ) -> torch.Tensor:
     """Sol-Attn training-free sparse attention (arXiv 2607.24027).
 
@@ -210,16 +233,20 @@ def sol_attn(
     below roughly 12k tokens dense or a fused attention is usually faster.
 
     Args:
-        q, k, v: ``(B, T, H, 128)`` tensors, same shape and dtype. The fused
-            backends take bfloat16 or float16; head_dim is fixed at 128.
+        q, k, v: ``(B, T, H, D)`` tensors of one dtype. k and v share a
+            length ``Tk >= T``: they may carry keys the queries leave out,
+            such as clean conditioning frames (see ``q_offset``). The fused
+            backends take bfloat16 or float16 at the head_dims their kernels
+            are built for (``sol_attn_is_available(device, head_dim)``).
+            CUDA SM75 and SM80 also accept float32 inputs and return float32.
         tau: Routing threshold in sigmas of the proxy row. Higher routes fewer
             blocks exactly: cheaper and less accurate.
         scale: Score scale; None means ``head_dim ** -0.5``.
         sink_blocks: ``[start, end)`` key blocks always attended exactly by every
             query -- conditioning rows, typically.
         sink_q: ``[start, end)`` query blocks that attend everything exactly.
-        key_bias: Per-key additive logit bias in natural log, ``(T,)``,
-            ``(B, T)`` or an SDPA-style ``(B|1, 1, 1, T)`` float or bool mask.
+        key_bias: Per-key additive logit bias in natural log, ``(Tk,)``,
+            ``(B, Tk)`` or an SDPA-style ``(B|1, 1, 1, Tk)`` float or bool mask.
             Honoured by the exact branch only, so biased blocks must be
             covered by ``sink_blocks``.
         topk_ratio: > 0 selects SLA-style top-k instead of the tau threshold:
@@ -231,15 +258,29 @@ def sol_attn(
             64-token block, for zero-padded tiles. Values are clamped to
             ``[1, rows in the block]``; dead rows are never keys and their
             output rows are unspecified.
-        coarse_gate: ``(B, T, H, 128)`` per-token gate for VSA's coarse branch:
+        coarse_gate: ``(B, T, H, D)`` per-token gate for VSA's coarse branch:
             ``gate * softmax(q_mean k_mean^T * scale) v_mean`` is added per block.
         token_aug: 0, or a multiple of 64 up to 256: up to that many tokens per
             query block are routed individually, the highest-scoring ones outside
             the routed blocks, and attended exactly. The eager reference ignores
             it.
+        q_offset: Index in the key sequence of q's first token, when k and v
+            are longer than q: query ``i`` is key ``q_offset + i``, so the
+            keys before it are a prefix (cover them with ``sink_blocks`` to
+            keep them exact). It only places the band of always-exact key
+            blocks around each query block. At most ``Tk - T``.
+        key_order_from: Spark-Attn key grouping (arXiv 2611.24256): from this
+            row on (a multiple of 64; earlier rows stay in place) each head's
+            rows are regrouped so that every 64-token block holds similar keys,
+            and the blocks a query block leaves out reach each of its rows as
+            one weighted summary key per block. Pairs with ``topk_ratio``.
+            ``sink_blocks`` and ``sink_q`` count blocks after the regrouping,
+            so they hold their original rows only below this row. CUDA and HIP;
+            needs k and v as long as q and no ``q_offset``, ``block_len``,
+            ``key_bias``, ``coarse_gate`` or ``token_aug``.
 
     Returns:
-        ``(B, T, H, 128)`` attention output.
+        ``(B, T, H, D)`` attention output, one row per query.
     """
     return torch.ops.comfy_kitchen.sol_attn(
         q, k, v, tau, scale,
@@ -251,6 +292,8 @@ def sol_attn(
         block_len,
         coarse_gate,
         int(token_aug),
+        int(q_offset),
+        None if key_order_from is None else int(key_order_from),
     )
 
 
@@ -290,7 +333,7 @@ def sol_attn_chunked(
     )
 
 
-def sol_attn_is_available(device: torch.device | int | None = None) -> bool:
+def sol_attn_is_available(device: torch.device | int | None = None, head_dim: int = 128) -> bool:
     """Whether the native Sol sidecar is available on the requested XPU.
 
     Per-call BF16/FP16, matching BTHD tensors and head-dimension 128 rules apply.
@@ -300,7 +343,7 @@ def sol_attn_is_available(device: torch.device | int | None = None) -> bool:
             device = torch.device("xpu", device)
         else:
             device = torch.device(device)
-        if device.type != "xpu" or not torch.xpu.is_available():
+        if device.type != "xpu" or head_dim != 128 or not torch.xpu.is_available():
             return False
         index = torch.xpu.current_device() if device.index is None else device.index
         return (0 <= index < torch.xpu.device_count()
@@ -309,6 +352,50 @@ def sol_attn_is_available(device: torch.device | int | None = None) -> bool:
                 and registry.get_constraints("xpu", "sol_attn") is not None)
     except (TypeError, ValueError, RuntimeError):
         return False
+
+
+def vsa2_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor | None,
+    thw: list[int],
+    text_len: int,
+    topk: int,
+    scale: float | None = None,
+    token_order: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """VSA2 sparse attention (Zhang et al., ICML 2026) over a joint text and video sequence, as FastVideo runs it;
+    backends/eager/vsa2_attn.py is the definition.
+
+    Args:
+        q, k, v: ``(B, T, H, 128)`` over the ``text_len + t * h * w`` tokens: the text, then the ``thw`` video
+            latent in raster order, unless ``token_order`` says otherwise.
+        gate: ``(B, T', H, 128)``, T' <= T, the coarse branch's gate (a layer's ``to_gate_compress``) for the
+            first T' input rows. Only video rows take it; None drops the branch.
+        thw: the latent's extent in tokens.
+        topk: tiles a query tile keeps on average: per head the router's top ``N_v * topk`` tile pairs are
+            attended exactly, plus every tile with itself.
+        scale: score scale; None means ``head_dim ** -0.5``.
+        token_order: int32 ``[T]`` permutation, the token each input row holds. The output keeps the input's rows.
+    """
+    return torch.ops.comfy_kitchen.vsa2_attn(q, k, v, gate, [int(x) for x in thw], int(text_len), int(topk), scale,
+                                             token_order)
+
+
+def memmove(dst: torch.Tensor, src: torch.Tensor):
+    """Copy src's bytes into dst in place; the two ranges may overlap."""
+    if dst.device.type == "cuda" and registry.is_available("hip" if torch.version.hip else "cuda"):
+        return _memmove_(dst, src)
+    dst.copy_(src.clone())
+
+
+def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
+    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_75+, or the HIP backend on a
+    GPU with matrix cores. Elsewhere the op is the eager definition, which scores every pair."""
+    if getattr(torch.version, "hip", None):
+        return sol_attn_is_available(device) and registry.get_constraints("hip", "vsa2_attn") is not None
+    return False
 
 
 def na3d(
@@ -377,6 +464,47 @@ def na2d(
     return out.squeeze(1)
 
 
+def window_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    windows: list[int] | list[list[int]],
+    temporal_window: int | None = None,
+    clamp: bool = True,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """Attention of query planes over local 2D windows of a stack of key planes.
+
+    The Tq query planes are the last Tq of the Tk key planes. Query plane i
+    attends key plane i + Tk - Tq and the ``temporal_window - 1`` before it
+    (all earlier planes when None). In key plane p a query at (y, x) attends
+    the ``windows[p]`` = (wh, ww) keys centered on (y, x), shifted inward at
+    the frame border when ``clamp`` is set (NATTEN) or cut off by it. With
+    Tq == Tk, one window and clamp this is ``na3d`` with a causal T axis.
+
+    Args:
+        q: ``(B, Tq, H, W, num_heads, head_dim)``.
+        k, v: ``(B, Tk, H, W, kv_heads, head_dim)``, kv_heads dividing
+            num_heads (grouped-query attention).
+        windows: One (wh, ww) for every key plane, or Tk of them.
+        temporal_window: Key planes each query plane attends, counting its own.
+        clamp: Shift border windows inward instead of cutting them off.
+        scale: Score scale; None means ``head_dim ** -0.5``.
+
+    Returns:
+        ``(B, Tq, H, W, num_heads, head_dim)`` attention output.
+    """
+    if windows and isinstance(windows[0], int):
+        windows = [windows]
+    if len(set(map(tuple, windows))) == 1:
+        windows = windows[:1]
+    kh = [int(wh) for wh, _ in windows]
+    kw = [int(ww) for _, ww in windows]
+    if temporal_window is None:
+        temporal_window = k.shape[1]
+    return torch.ops.comfy_kitchen.window_attention(q, k, v, kh, kw, temporal_window, clamp, scale)
+
+
 def adaln(
     x: torch.Tensor,
     scale: torch.Tensor,
@@ -405,11 +533,13 @@ def fp16_conv3d(
     stride: int | tuple[int, int, int] = 1,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Conv3D with optional bias and residual epilogue.
+    """fp16 conv3d with bias and residual fused into the epilogue.
 
-    x [N, C, D, H, W], weight [K, C, T, R, S], zero padding only. CUDA uses
-    FP16 accumulation; the current XPU implementation accumulates in FP32.
-    x and out may be NDHWC-ordered views of larger tensors.
+    x [N, C, D, H, W], weight [K, C, T, R, S], zero padding only. Same opt-in as
+    fp16_linear; on CUDA it accumulates in fp16 except for deep reductions, which take an
+    fp32-accumulate kernel, and on ROCm always in fp32. The ROCm kernel also takes bf16
+    operands. Shapes the kernel declines run torch's conv. x and out may be NDHWC-ordered
+    views of larger tensors, so a tiled conv needs no per-tile copies. XPU accumulates in FP32.
     """
     stride = [stride] * 3 if isinstance(stride, int) else list(stride)
     if out is None:
@@ -428,21 +558,29 @@ def group_norm_silu_pad3d(
     silu: bool = True,
     zero_pad: bool = False,
     out: torch.Tensor | None = None,
+    stats: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-frame GroupNorm, SiLU and causal conv3d padding in one pass.
 
-    x [B, C, T, H, W]; pad is (left, right, top, bottom, front). The spatial
-    border reflects unless zero_pad is set; front frames are always zero.
-    If out is provided, write into that tensor or frame-offset view.
+    x [B, C, T, H, W]; pad is (left, right, top, bottom, front). The spatial border
+    reflects, or is zero when zero_pad; the front frames are always zero. weight=None is
+    pad-only. stats from group_norm_stats3d normalizes with those per-frame statistics
+    instead of x's own, so x may be a row strip of the frame they describe. Output is
+    channels_last_3d, into out when given, which is returned; for a batch of one out may
+    be a frame-offset view, leaving room for a caller's real halo.
     """
     if out is None:
         return torch.ops.comfy_kitchen.group_norm_silu_pad3d(
-            x, weight, bias, num_groups, eps, list(pad), silu, zero_pad,
-        )
+            x, weight, bias, num_groups, eps, list(pad), silu, zero_pad, stats)
     torch.ops.comfy_kitchen.group_norm_silu_pad3d_out(
-        x, weight, bias, num_groups, eps, list(pad), silu, zero_pad, out,
-    )
+        x, weight, bias, num_groups, eps, list(pad), silu, zero_pad, out, stats)
     return out
+
+
+def group_norm_stats3d(x: torch.Tensor, num_groups: int = 32, eps: float = 1e-6) -> torch.Tensor:
+    """Per-frame GroupNorm statistics of x [B, C, T, H, W]: float32 [B*T, num_groups, 2]
+    of (mean, rstd), for group_norm_silu_pad3d's stats argument."""
+    return torch.ops.comfy_kitchen.group_norm_stats3d(x, num_groups, eps)
 
 
 def rms_adaln(
@@ -1039,6 +1177,29 @@ def mm_int8(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return impl(**kwargs)
 
 
+def rms_gated_residual(
+    activation: torch.Tensor,
+    norm_weight: torch.Tensor,
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float = 1.0e-5,
+) -> torch.Tensor:
+    """Compute ``residual + gate * rms_norm(activation, norm_weight)``.
+
+    Each step is rounded to the input dtype as in the unfused PyTorch ops.
+    """
+    return _call_backend(
+        "rms_gated_residual",
+        {
+            "activation": activation,
+            "norm_weight": norm_weight,
+            "residual": residual,
+            "gate": gate,
+            "eps": eps,
+        },
+    )
+
+
 def fp16_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1046,10 +1207,11 @@ def fp16_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """FP16 linear with optional ``residual + residual_scale * out`` epilogue.
+    """fp16 linear, optionally with ``residual + residual_scale * out`` fused.
 
-    CUDA uses the numerics of ``torch.backends.cuda.matmul.allow_fp16_accumulation``.
-    The current XPU implementation accumulates in FP32.
+    On CUDA it accumulates in fp16, the same numerics as
+    ``torch.backends.cuda.matmul.allow_fp16_accumulation``, so route here only when
+    the user opted into that mode. On ROCm and XPU it accumulates in fp32.
     """
     if x.device.type == "cuda" and not _fp16_linear_fills_gpu(
         x.shape[:-1].numel(), weight.shape[0], weight.shape[1]
@@ -1095,6 +1257,7 @@ def int8_linear(
     input_act_eps: float = 0.0,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
+    weight_tiled: bool = False,
 ) -> torch.Tensor:
     """INT8 linear layer dynamically quantized.
 
@@ -1119,6 +1282,8 @@ def int8_linear(
             addcmul), fused into the GEMM epilogue where supported. XPU
             currently applies it with a separate native kernel.
         residual_scale: Per-channel [N] scale for the residual form.
+        weight_tiled: ``weight`` uses the resident tiled layout produced by
+            ``TensorWiseINT8Layout.optimize_for_gemm``.
 
     Returns:
         Result tensor.
@@ -1139,8 +1304,69 @@ def int8_linear(
         "residual": residual,
         "residual_scale": residual_scale,
     }
-    impl = registry.get_implementation("int8_linear", kwargs=kwargs)
+    operation = "int8_linear_tiled_weight" if weight_tiled else "int8_linear"
+    impl = registry.get_implementation(operation, kwargs=kwargs)
     return impl(**kwargs)
+
+
+def int8_linear_modulated(
+    x: torch.Tensor,
+    modulation_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+) -> torch.Tensor:
+    """Batch-one modulation with fused INT8 quantization."""
+    if out_dtype is None:
+        out_dtype = torch.bfloat16
+    return _call_backend(
+        "int8_linear_modulated",
+        {
+            "x": x,
+            "modulation_scale": modulation_scale,
+            "weight": weight,
+            "weight_scale": weight_scale,
+            "bias": bias,
+            "out_dtype": out_dtype,
+            "convrot": convrot,
+            "convrot_groupsize": convrot_groupsize,
+        },
+    )
+
+
+def int8_linear_rms_modulated(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    modulation_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+) -> torch.Tensor:
+    """INT8 projection with RMSNorm and batch-one modulation in its producer."""
+    if out_dtype is None:
+        out_dtype = torch.bfloat16
+    return _call_backend(
+        "int8_linear_rms_modulated",
+        {
+            "x": x,
+            "norm_weight": norm_weight,
+            "norm_eps": norm_eps,
+            "modulation_scale": modulation_scale,
+            "weight": weight,
+            "weight_scale": weight_scale,
+            "bias": bias,
+            "out_dtype": out_dtype,
+            "convrot": convrot,
+            "convrot_groupsize": convrot_groupsize,
+        },
+    )
 
 
 def delaunay3d(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1163,7 +1389,7 @@ def delaunay3d(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.
 
 
 def mesh_bvh(triangles: torch.Tensor):
-    """Linear BVH over triangles (F, 3, 3) float32 for closest_point_on_mesh.
+    """Linear BVH over triangles (F, 3, 3) float32 for closest_point_on_mesh and closest_hit_on_mesh.
 
     Returns a reusable tuple (triangles in Morton order, their original ids, child links,
     node boxes).
@@ -1184,6 +1410,22 @@ def closest_point_on_mesh(
     """
     kwargs = {"bvh": bvh, "points": points, "max_dist": max_dist}
     impl = registry.get_implementation("closest_point_on_mesh", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def closest_hit_on_mesh(
+    bvh, origins: torch.Tensor, directions: torch.Tensor, tmin: float = 0.0, tmax: float = float("inf"),
+    cull_backface: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Nearest hit on the `bvh` mesh of each ray origins + t * directions, (N, 3) float32, for t in (tmin, tmax).
+
+    Triangles are double-sided unless cull_backface, which keeps those whose winding normal faces the ray; edges
+    count as inside. Returns (t (N,) float32, triangle id (N,) int64 into the triangles given to mesh_bvh); rays
+    that hit nothing get t = tmax and triangle -1.
+    """
+    kwargs = {"bvh": bvh, "origins": origins, "directions": directions, "tmin": tmin, "tmax": tmax,
+              "cull_backface": cull_backface}
+    impl = registry.get_implementation("closest_hit_on_mesh", kwargs=kwargs)
     return impl(**kwargs)
 
 

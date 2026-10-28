@@ -153,14 +153,18 @@ find_package(hip REQUIRED CONFIG)
 
 set(HIP_SOURCES
     ops/per_tensor_fp8.hip
+    ops/dequantize_nvfp4.hip
+    ops/dequantize_mxfp8.hip
     ops/stochastic_round_fp8.hip
     ops/quantize_int8.hip
+    ops/rms_gated_residual.hip
     ops/gemm_fp8.hip
     ops/gemm_int8.hip
     ops/gemm_fp16.hip
     ops/conv3d_fp16.hip
     ops/convrot_w4a4.hip
     ops/adaln.hip
+    ops/rms_convrot_quant.hip
     ops/group_norm_pad3d.hip
     ops/na3d.hip
     sage_attention/quant_qk_int8.hip
@@ -173,6 +177,8 @@ set(HIP_SOURCES
     sage_attention/sol_attn_route.hip
     sage_attention/sol_attn_exact.hip
     sage_attention/sol_attn_token.hip
+    sage_attention/sol_key_order.hip
+    sage_attention/vsa2_router.hip
     ops/apply_rope.hip
     ops/flash_decode.hip
     ops/rms_rope.hip
@@ -182,7 +188,42 @@ set(HIP_SOURCES
     ops/w4a8_gemv.hip
     ops/w4a8_requant.hip
     ops/gated_delta.hip
+    ops/memmove.hip
+    ops/delaunay3d.hip
+    ops/mesh_bvh.hip
+    ops/connected_components.hip
+    ops/edge_collapse.hip
+    ops/min_cut.hip
 )
+
+# The geometry predicates rely on IEEE semantics: the double-double sums need exact
+# rounding that reassociation cancels away, and an infinite cutoff must stay infinite.
+# Source options follow the target's, so this overrides -ffast-math for these files.
+set_source_files_properties(
+    ops/delaunay3d.hip
+    ops/mesh_bvh.hip
+    ops/connected_components.hip
+    ops/edge_collapse.hip
+    ops/min_cut.hip
+    PROPERTIES COMPILE_OPTIONS "-fno-fast-math"
+)
+
+# Round shared-edge products separately so adjacent triangles agree on ray hits.
+set_property(SOURCE ops/mesh_bvh.hip APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+
+# All INT8 GEMM schedules round (acc * row_scale) * column_scale before
+# adding bias. Fast math can fuse the add or reassociate the scales.
+set_source_files_properties(ops/gemm_int8.hip PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+
+# Both E2M1 and E4M3 encode signed zero. Preserve its sign through the
+# scale multiplication and narrowing, and match CUDA FTZ for fp32 products.
+set_source_files_properties(ops/dequantize_nvfp4.hip PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math;-fgpu-flush-denormals-to-zero")
+
+# Eager keeps signed zero and fp32 subnormal products; match it bit for bit.
+set_source_files_properties(ops/dequantize_mxfp8.hip PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math")
 
 set(CPP_SOURCES
     dlpack_bindings.cpp
@@ -214,6 +255,27 @@ target_include_directories(comfy_kitchen_hip_kernels PRIVATE
 )
 target_link_libraries(comfy_kitchen_hip_kernels PRIVATE hip::host)
 
+# Sol-Attn's head width is a compile-time constant (sol_common.h): its sources are built again for
+# every width other than 128. This list is the only one: the binding dispatches on it (SOL_WIDTHS) and
+# Python reads it back as _C.sol_attn_head_dims.
+set(SOL_ATTN_EXTRA_HEAD_DIMS 64 96 256)
+list(TRANSFORM SOL_ATTN_EXTRA_HEAD_DIMS REPLACE "(.+)" "X(\\1, name)" OUTPUT_VARIABLE SOL_WIDTHS)
+list(JOIN SOL_WIDTHS " " SOL_WIDTHS)
+file(CONFIGURE OUTPUT sol_attn_widths.h CONTENT "#define SOL_WIDTHS(X, name) ${SOL_WIDTHS}\n")
+set(SOL_ATTN_SOURCES ${HIP_SOURCES})
+list(FILTER SOL_ATTN_SOURCES INCLUDE REGEX "sol_attn")
+set(SOL_ATTN_WIDTH_OBJECTS)
+foreach(hd ${SOL_ATTN_EXTRA_HEAD_DIMS})
+    add_library(comfy_sol_attn_hd${hd} OBJECT ${SOL_ATTN_SOURCES})
+    target_compile_definitions(comfy_sol_attn_hd${hd} PRIVATE SOL_HEAD_DIM=${hd})
+    target_compile_options(comfy_sol_attn_hd${hd} PRIVATE
+        $<TARGET_PROPERTY:comfy_kitchen_hip_kernels,COMPILE_OPTIONS>)
+    target_include_directories(comfy_sol_attn_hd${hd} PRIVATE
+        $<TARGET_PROPERTY:comfy_kitchen_hip_kernels,INCLUDE_DIRECTORIES>)
+    target_link_libraries(comfy_sol_attn_hd${hd} PRIVATE hip::host)
+    list(APPEND SOL_ATTN_WIDTH_OBJECTS $<TARGET_OBJECTS:comfy_sol_attn_hd${hd}>)
+endforeach()
+
 # NOMINSIZE: nanobind_add_module() otherwise puts -Os on the whole target, which the
 # kernel object target already avoids. Keep it off the binding translation unit too.
 if(Python_VERSION VERSION_GREATER_EQUAL "3.12")
@@ -231,12 +293,14 @@ else()
 endif()
 
 target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_hip_kernels>)
+target_sources(_C PRIVATE ${SOL_ATTN_WIDTH_OBJECTS})
 
 target_compile_definitions(_C PRIVATE NB_STATIC)
 
 target_include_directories(_C PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${_CK_HIP_GENERATED_INCLUDE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
 )
 
 target_link_libraries(_C PRIVATE hip::host)
