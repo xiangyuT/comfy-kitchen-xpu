@@ -58,6 +58,21 @@ def test_cuda_int8_cublas_turing_n_alignment(monkeypatch):
     assert calls == [0]
 
 
+@requires_cuda_backend
+@pytest.mark.parametrize("rows", [16, 17, 32, 33, 591])
+def test_turing_int8_cublas_ragged_prefill(rows, device):
+    if torch.cuda.get_device_capability(device) != (7, 5):
+        pytest.skip("Turing cuBLASLt alignment")
+
+    # Odd K and N also exercise trimming an accumulator padded on both axes.
+    x = torch.randint(-7, 8, (rows, 257), device=device, dtype=torch.int8)
+    weight = torch.randint(-7, 8, (65, 257), device=device, dtype=torch.int8)
+    result = cuda._cublas_int8_mm(x, weight, torch.cuda.current_stream(device).cuda_stream)
+    expected = x.cpu().int() @ weight.cpu().int().T
+    assert result.is_contiguous()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
 def test_nvidia_16_series_list_matches_comfyui():
     assert cuda._NVIDIA_16_SERIES == COMFYUI_NVIDIA_16_SERIES
 
@@ -219,24 +234,27 @@ def test_turing_int8_fused_gemm_matches_reference(
 def test_int8_linear_routes_turing_to_fused_kernel(seed, monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if not hasattr(cuda._C, "cutlass_turing_int8_dequant"):
+    if not hasattr(cuda._C, "quantize_turing_int8_linear"):
         pytest.skip("CUDA extension was built without the Turing INT8 kernel")
 
-    x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(128, 256, device="cuda", dtype=torch.float16)
     weight = torch.randint(-127, 128, (128, 256), device="cuda", dtype=torch.int8)
     weight_scale = torch.rand(128, device="cuda", dtype=torch.float32)
-    original = cuda._int8_linear_turing_quantized
+    original = cuda._C.quantize_turing_int8_linear
     calls = []
 
     def record_call(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
+        accepted = original(*args, **kwargs)
+        calls.append(accepted)
+        return accepted
 
     monkeypatch.setattr(cuda, "_cuda_device_is_turing", lambda _device_index: True)
-    monkeypatch.setattr(cuda, "_int8_linear_turing_quantized", record_call)
-    output = cuda.int8_linear(x, weight, weight_scale, out_dtype=torch.bfloat16)
+    monkeypatch.setattr(cuda._C, "quantize_turing_int8_linear", record_call)
+    output = cuda.int8_linear(x, weight, weight_scale, out_dtype=torch.float16)
 
-    assert output.shape == (128, 128)
+    xq, xs = cuda.quantize_int8_rowwise(x)
+    expected = (xq.float() @ weight.float().T) * xs.reshape(-1, 1) * weight_scale
+    torch.testing.assert_close(output, expected.half(), rtol=0.002, atol=0.002)
     assert calls == [True]
 
 
@@ -405,6 +423,31 @@ class TestTensorWiseINT8Layout:
         assert set(sd.keys()) == {"", "_scale"}
         assert sd[""].dtype == torch.int8
         assert sd["_scale"].numel() == 1
+
+    @pytest.mark.parametrize(("n", "k"), [(128, 1024), (512, 1024), (11520, 3840)])
+    def test_linear_never_relayouts_weight_storage(self, seed, n, k):
+        """Dynamic VRAM owns the weight buffer: linear must read it in place."""
+        import comfy_kitchen as ck
+        from comfy_kitchen.tensor import QuantizedTensor, TensorWiseINT8Layout
+
+        x = torch.randn(512, k, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+        qt = QuantizedTensor.from_float(
+            w, "TensorWiseINT8Layout", per_channel=True
+        )
+        row_major, scale = TensorWiseINT8Layout.get_plain_tensors(qt)
+        ptr = qt._qdata.data_ptr()
+        snapshot = qt._qdata.clone()
+
+        with torch.inference_mode():
+            reference = ck.int8_linear(
+                x, row_major.clone(), scale, out_dtype=x.dtype
+            )
+            candidate = torch.nn.functional.linear(x, qt)
+
+        assert torch.equal(candidate, reference)
+        assert qt._qdata.data_ptr() == ptr
+        assert torch.equal(qt._qdata, snapshot)
 
     def test_supports_fast_matmul(self):
         """supports_fast_matmul returns True on CUDA SM >= 7.5."""
@@ -960,6 +1003,52 @@ class TestTensorWisePublicAPI:
         assert out.dtype == torch.bfloat16
 
 
+def test_fused_rms_modulated_declines_batched_modulation():
+    """A per-sample (B > 1) modulation falls back to the unfused composition."""
+    width = 256
+    x = torch.randn(2, 4, width, dtype=torch.bfloat16)
+    norm_weight = torch.ones(width, dtype=torch.bfloat16)
+    modulation_scale = torch.zeros(2, width, dtype=torch.bfloat16)
+
+    # The shape checks run before any weight is inspected.
+    assert (
+        TensorWiseINT8Layout.fused_rms_modulated(
+            x, None, None, norm_weight, 1.0e-6, modulation_scale
+        )
+        is NotImplemented
+    )
+
+
+def test_fused_rms_modulated_declines_without_native_backend():
+    """Without a native kernel the fused method leaves the unfused path to the caller."""
+    from comfy_kitchen.tensor import QuantizedTensor
+
+    torch.manual_seed(0)
+    width = 256
+    x = torch.randn(1, 4, width, dtype=torch.bfloat16)
+    norm_weight = torch.rand(width, dtype=torch.bfloat16) + 0.5
+    modulation_scale = torch.randn(1, width, dtype=torch.bfloat16) * 0.25
+
+    def weight(n, k):
+        return QuantizedTensor.from_float(
+            torch.randn(n, k, dtype=torch.bfloat16), "TensorWiseINT8Layout",
+            per_channel=True, convrot=True, convrot_groupsize=256,
+        )
+
+    qkv = weight(3 * width, width)
+
+    # CPU tensors only match the eager backend.
+    assert TensorWiseINT8Layout.fused_rms_modulated(
+        x, qkv, None, norm_weight, 1.0e-6, modulation_scale
+    ) is NotImplemented
+
+    # An explicit eager override still runs the reference composition.
+    with ck.use_backend("eager"):
+        out = TensorWiseINT8Layout.fused_rms_modulated(
+            x, qkv, None, norm_weight, 1.0e-6, modulation_scale
+        )
+    assert out is not NotImplemented
+    assert out.shape == (1, 4, 3 * width)
 class TestBandedStreamK:
     """The banded stream-K tile order must give bit-identical output to the identity order."""
 
@@ -1054,4 +1143,47 @@ class TestBandedStreamK:
         assert pick(2048, n, k) in (0, 1)                 # 16.8 MB: below any threshold
         m = 9216                                          # 75.5 MB
         assert pick(m, n, k) == (13 if m * k > threshold else 0)
-        assert pick(4096, 24576, 32768) in (0, 1)         # fewer M tiles than N: no reroute
+        selected = pick(4096, 24576, 32768)
+        expected = {13} if l2 >= 16 << 20 else {0, 1}
+        assert selected in expected
+
+    @requires_cuda_backend
+    def test_scalar_scale_graph_reads_updated_value(self, seed):
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0)):
+            pytest.skip("Native scalar INT8 GEMM targets SM90/SM100")
+        a = torch.randint(-8, 8, (1024, 256), dtype=torch.int8, device="cuda")
+        b = torch.randint(-8, 8, (128, 256), dtype=torch.int8, device="cuda")
+        xs = torch.full((1024,), 0.125, device="cuda")
+        ws = torch.full((), 0.0625, device="cuda")
+        bias = cuda._empty_cuda_tensor(a.device, torch.bfloat16)
+        out = torch.empty(1024, 128, dtype=torch.bfloat16, device="cuda")
+        args = (a, b, xs, ws, bias, out)
+        stream = torch.cuda.current_stream().cuda_stream
+        expected = ((a.float() @ b.float().t()) / 128).bfloat16()
+
+        assert cuda._C.cutlass_int8_dequant_scalar(*(cuda._wrap_for_dlpack(t) for t in args), stream)
+        assert torch.equal(out, expected)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            stream = torch.cuda.current_stream().cuda_stream
+            assert cuda._C.cutlass_int8_dequant_scalar(*(cuda._wrap_for_dlpack(t) for t in args), stream)
+        ws.fill_(0.125)
+        graph.replay()
+        assert torch.equal(out, expected * 2)
+
+
+@requires_cuda_backend
+@pytest.mark.parametrize("rows", [8, 9, 4352])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_convrot_bf16_fast_path_matches_existing_kernel(rows, offset):
+    # Force the reference through the original 64-lane recipe using unaligned
+    # storage. Offset exercises the fallback; rows 8/9 cross fast dispatch.
+    torch.manual_seed(8713)
+    storage = torch.randn(rows * 4096 + offset, device="cuda", dtype=torch.bfloat16)
+    x = storage[offset:].view(rows, 4096)
+    q, scale = cuda.quantize_int8_rowwise_convrot(x, 256)
+    reference = torch.empty(x.numel() + 1, device=x.device, dtype=x.dtype)[1:].view_as(x)
+    reference.copy_(x)
+    expected_q, expected_scale = cuda.quantize_int8_rowwise_convrot64(reference, 256)
+    assert torch.equal(q, expected_q)
+    assert torch.equal(scale.view(torch.int32), expected_scale.view(torch.int32))

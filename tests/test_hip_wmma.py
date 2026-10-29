@@ -4,6 +4,8 @@ Skipped unless the backend registered, which requires an RDNA2/3/4 device and th
 compiled extension. The GEMM tests need matrix cores on top of that, so they are
 skipped on RDNA2, which has none; see needs_wmma.
 """
+import dataclasses
+
 import pytest
 import torch
 
@@ -19,8 +21,10 @@ from comfy_kitchen.backends.eager.quantization import (
 )
 from comfy_kitchen.constraints import validate_function_call
 from comfy_kitchen.registry import registry
-from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
+from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor, TensorWiseINT8Layout
 from comfy_kitchen.tensor.int8_utils import _build_hadamard
+
+from .conftest import skip_unless_gfx12_wmma
 
 
 def _unavailable_reason() -> str | None:
@@ -112,7 +116,7 @@ def test_scaled_mm_fp8_matches_reference(hip, m, n, k, bias):
     torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
 
 
-@pytest.mark.parametrize(("m", "n", "k"), GEMM_SHAPES)
+@pytest.mark.parametrize(("m", "n", "k"), [*GEMM_SHAPES, (257, 137, 1024)])
 @pytest.mark.parametrize("per_channel", [False, True])
 @needs_wmma
 def test_int8_linear_matches_eager(m, n, k, per_channel):
@@ -156,11 +160,11 @@ def test_int8_linear_convrot_matches_eager():
 
 
 @needs_wmma
-@pytest.mark.parametrize("k", [3840, 10240, 32768])
-def test_int8_linear_convrot_large_k_matches_eager(k):
+@pytest.mark.parametrize(("m", "k"), [(64, 3840), (64, 10240), (64, 32768), (513, 32768)])
+def test_int8_linear_convrot_large_k_matches_eager(m, k):
     """G=256 INT8 convrot: fused (3840, 10240), global spill (32768) vs eager."""
     torch.manual_seed(k)
-    m, n = 64, 256
+    n = 256
     x = torch.randn(m, k, device=DEV, dtype=torch.bfloat16)
     w = torch.randn(n, k, device=DEV, dtype=torch.bfloat16)
     wq, ws = ck.quantize_int8_rowwise(w)
@@ -174,6 +178,337 @@ def test_int8_linear_convrot_large_k_matches_eager(k):
 
     scale = ref.float().abs().max().item()
     assert (out.float() - ref.float()).abs().max().item() < 0.05 * scale
+
+
+@needs_wmma
+@pytest.mark.parametrize(("m", "k"), [(9, 3840), (511, 10240), (512, 10240), (513, 10240),
+                                       (129, 12288), (129, 14336), (3073, 14336)])
+def test_gfx12_swiglu_preserves_float_intermediates(hip, m, k):
+    skip_unless_gfx12_wmma()
+
+    n = 128
+    gate = torch.full((m, k), 0.5, device=DEV, dtype=torch.bfloat16)
+    up = torch.full_like(gate, 0.75)
+    weight = torch.zeros((n, k), device=DEV, dtype=torch.int8)
+    weight[:, 0] = 1
+    weight_scale = torch.ones(n, device=DEV, dtype=torch.float32)
+
+    with ck.use_backend("hip"):
+        output = ck.int8_linear(
+            torch.cat((gate, up), dim=-1), weight, weight_scale, None, torch.bfloat16,
+            convrot=True, convrot_groupsize=256, input_act="swiglu",
+        )
+
+    # Regular Hadamard rows sum to one, so a constant row is unchanged by
+    # rotation. The unit projection recovers its BF16-rounded value exactly.
+    # round_bf16(silu(0.5) * 0.75) = 0.2333984375; rounding SiLU first gives
+    # 0.232421875 instead. This distinguishes fused from eager arithmetic.
+    assert torch.equal(output, torch.full_like(output, 0.2333984375))
+
+
+@needs_wmma
+def test_int8_convrot_linear_is_independent_of_zero_padding(hip):
+    skip_unless_gfx12_wmma()
+    torch.manual_seed(414)
+    m, n, k = 129, 128, 5376
+    x = (torch.randn(m, k, device=DEV) *
+         torch.logspace(-5, 5, k, device=DEV)).bfloat16()
+    weight = torch.randint(-127, 128, (n, k), device=DEV, dtype=torch.int8)
+    scales = torch.rand(n, device=DEV)
+
+    with ck.use_backend("hip"):
+        expected = ck.int8_linear(x, weight, scales, out_dtype=torch.float32, convrot=True)
+        # A whole zero Hadamard group changes neither rotation nor row maxima.
+        # This width changes the quantizer's unrolled-loop tail on Windows HIP.
+        padded = ck.int8_linear(
+            torch.nn.functional.pad(x, (0, 768)),
+            torch.nn.functional.pad(weight, (0, 768)),
+            scales, out_dtype=torch.float32, convrot=True,
+        )
+        # Narrowing the output also switches tiled/row-major activation storage.
+        narrow = ck.int8_linear(
+            x, weight[:64], scales[:64], out_dtype=torch.float32, convrot=True,
+        )
+
+    assert torch.equal(expected, padded)
+    assert torch.equal(expected[:, :64], narrow)
+
+
+@needs_wmma
+@pytest.mark.parametrize("input_act", [None, "gelu_tanh", "swiglu"])
+@pytest.mark.parametrize("k", [3840, 10240, 14336])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_int8_convrot_linear_is_row_independent(hip, input_act, k, out_dtype, with_bias):
+    skip_unless_gfx12_wmma()
+    torch.manual_seed(414)
+    m, n = 1153, 128
+    width = k * (2 if input_act == "swiglu" else 1)
+    x = (torch.randn(m, width, device=DEV) *
+         torch.logspace(-3, 3, width, device=DEV)).bfloat16()
+    weight = torch.randint(-127, 128, (n, k), device=DEV, dtype=torch.int8)
+    scales = torch.rand(n, device=DEV)
+    bias = torch.randn(n, device=DEV) if with_bias else None
+
+    with ck.use_backend("hip"):
+        def linear(rows):
+            return ck.int8_linear(
+                rows, weight, scales, bias, out_dtype, convrot=True,
+                convrot_groupsize=256, input_act=input_act,
+            )
+
+        whole = linear(x)
+        # Both dispatch sides, plus an absent or partial second dual-M tile.
+        split = torch.cat((linear(x[:1023]), linear(x[1023:])))
+        boundary = linear(x[:1024])
+        tail = linear(x[:1025])
+
+    assert torch.equal(whole, split)
+    assert torch.equal(whole[:1024], boundary)
+    assert torch.equal(whole[:1025], tail)
+
+
+@needs_wmma
+def test_gfx12_modulated_qkv_is_exact(hip):
+    skip_unless_gfx12_wmma()
+
+    torch.manual_seed(34)
+    m, n, k = 64, 11520, 3840
+    x = torch.randn((1, m, k), device=DEV, dtype=torch.bfloat16)
+    modulation_scale = (
+        torch.randn((1, k), device=DEV, dtype=torch.bfloat16) * 0.25
+    )
+    weight = torch.randint(-127, 128, (n, k), device=DEV, dtype=torch.int8)
+    weight_scale = torch.rand(n, device=DEV, dtype=torch.float32) + 0.25
+
+    with ck.use_backend("hip"):
+        reference = ck.int8_linear(
+            x * (1.0 + modulation_scale.unsqueeze(1)),
+            weight, weight_scale, None, torch.bfloat16,
+            convrot=True, convrot_groupsize=256,
+        )
+        candidate = ck.int8_linear_modulated(
+            x, modulation_scale, weight, weight_scale, None, torch.bfloat16,
+            convrot=True, convrot_groupsize=256,
+        )
+
+    assert torch.equal(candidate, reference)
+
+
+def _convrot_int8_weight(n: int, k: int) -> QuantizedTensor:
+    return QuantizedTensor.from_float(
+        torch.randn(n, k, device=DEV, dtype=torch.bfloat16),
+        "TensorWiseINT8Layout", per_channel=True, convrot=True,
+        convrot_groupsize=256,
+    )
+
+
+def _snapshot_weights(weights):
+    return [
+        (w._qdata.data_ptr(), w._qdata.clone(), w._params.scale.clone())
+        for w in weights
+    ]
+
+
+def _assert_weights_untouched(weights, snapshot):
+    """Dynamic VRAM owns weight storage: fused ops must read it in place."""
+    for weight, (ptr, qdata, scale) in zip(weights, snapshot, strict=True):
+        assert weight._qdata.data_ptr() == ptr
+        assert torch.equal(weight._qdata, qdata)
+        assert torch.equal(weight._params.scale, scale)
+
+
+def _modulated_rms(x, norm_weight, eps, modulation_scale):
+    normalized = torch.nn.functional.rms_norm(
+        x, (x.shape[-1],), norm_weight, eps
+    )
+    return normalized * (1.0 + modulation_scale.unsqueeze(1))
+
+
+@needs_wmma
+def test_gfx12_fused_rms_modulated_matches_unfused(hip):
+    skip_unless_gfx12_wmma()
+
+    torch.manual_seed(36)
+    m, n, k = 256, 3840, 3840
+    eps = 1.0e-6
+    x = torch.randn((1, m, k), device=DEV, dtype=torch.bfloat16)
+    norm_weight = torch.rand(k, device=DEV, dtype=torch.bfloat16) + 0.5
+    modulation_scale = (
+        torch.randn((1, k), device=DEV, dtype=torch.bfloat16) * 0.25
+    )
+    weight = _convrot_int8_weight(n, k)
+    qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
+    snapshot = _snapshot_weights([weight])
+
+    with torch.inference_mode(), ck.use_backend("hip"):
+        reference = ck.int8_linear(
+            _modulated_rms(x, norm_weight, eps, modulation_scale),
+            qdata, scale, None, torch.bfloat16,
+            convrot=True, convrot_groupsize=256,
+        )
+        candidate = TensorWiseINT8Layout.fused_rms_modulated(
+            x, weight, None, norm_weight, eps, modulation_scale
+        )
+
+    assert candidate is not NotImplemented
+    assert torch.equal(candidate, reference)
+    _assert_weights_untouched([weight], snapshot)
+
+
+@pytest.mark.parametrize(
+    ("rows", "width"),
+    [(160, 3840), (4096, 3840), (97, 3072)],
+)
+def test_rms_gated_residual_is_exact(hip, rows, width):
+    torch.manual_seed(8404 + rows + width)
+    activation = torch.randn(
+        (1, rows, width), device=DEV, dtype=torch.bfloat16)
+    residual = torch.randn_like(activation)
+    norm_weight = torch.randn(width, device=DEV, dtype=torch.bfloat16)
+    gate = torch.tanh(torch.randn(
+        (1, 1, width), device=DEV, dtype=torch.bfloat16))
+    eps = 1.0e-5
+    reference = residual + gate * torch.nn.functional.rms_norm(
+        activation, (width,), norm_weight, eps)
+
+    with ck.use_backend("hip"):
+        candidate = ck.rms_gated_residual(
+            activation, norm_weight, residual, gate, eps)
+
+    assert torch.equal(candidate, reference)
+
+
+@pytest.mark.parametrize(("m", "n"), [(160, 3840), (512, 3840), (512, 11520)])
+@needs_wmma
+def test_gfx12_int8_gemm_is_exact(hip, m, n):
+    skip_unless_gfx12_wmma()
+
+    torch.manual_seed(2)
+    k = 3840
+    a = torch.randint(-127, 128, (m, k), device=DEV, dtype=torch.int8)
+    b = torch.randint(-127, 128, (n, k), device=DEV, dtype=torch.int8)
+    scale_a = torch.rand(m, device=DEV, dtype=torch.float32) + 0.25
+    scale_b = torch.rand(n, device=DEV, dtype=torch.float32) + 0.25
+    candidate = torch.empty((m, n), device=DEV, dtype=torch.bfloat16)
+    stream = hip._stream(a)
+    hip._C.int8_gemm(
+        hip._dl(a), hip._dl(b), hip._dl(candidate), hip._dl(scale_a),
+        hip._dl(scale_b), 1, None, m, n, k,
+        hip.DTYPE_TO_CODE[torch.bfloat16], stream,
+    )
+    torch.cuda.synchronize()
+    reference = (
+        ck.mm_int8(a, b.t().contiguous()).float()
+        * scale_a[:, None]
+        * scale_b[None, :]
+    ).to(torch.bfloat16)
+    assert torch.equal(candidate, reference)
+
+
+@needs_wmma
+# 257 rows: single-M kernel. The other two reach the gfx12 large-M kernel on a
+# 32-WGP device (200 and 288 blocks of 256x256): a 76-row M tail, a 16-column N
+# tail and the minimum two K-blocks, then full tiles only with 16 K-blocks, so
+# the per-block K-walk rotation wraps.
+@pytest.mark.parametrize(("m", "n", "k"), [(257, 256, 1024), (1100, 10000, 128), (2304, 8192, 1024)])
+def test_int8_generic_tiled_a_is_exact(hip, m, n, k):
+    """Physical A tiling is a dimensional contract, not a model shape."""
+    torch.manual_seed(211)
+    x = torch.randn((m, k), device=DEV, dtype=torch.bfloat16)
+    b = torch.randint(-127, 128, (n, k), device=DEV, dtype=torch.int8)
+    scale_b = torch.rand(n, device=DEV, dtype=torch.float32) + 0.25
+    padded_m = (m + 127) // 128 * 128
+    padded_x = torch.nn.functional.pad(x, (0, 0, 0, padded_m - m))
+    row_a, padded_scale_a = hip._rotate_quant_int8(padded_x, 64 if k < 256 else 256)
+    tiled_scale_a = padded_scale_a[:m]
+    tiled_a = (
+        row_a.reshape(padded_m // 128, 128, k // 128, 128)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+    )
+    row_a = (
+        tiled_a.reshape(padded_m // 128, k // 128, 128, 128)
+        .permute(0, 2, 1, 3)
+        .reshape(padded_m, k)[:m]
+        .contiguous()
+    )
+
+    reference = torch.empty((m, n), device=DEV, dtype=torch.bfloat16)
+    row_major = torch.empty_like(reference)
+    stream = hip._stream(x)
+    hip._C.int8_gemm(
+        hip._dl(row_a), hip._dl(b), hip._dl(reference), hip._dl(tiled_scale_a),
+        hip._dl(scale_b), 1, None, m, n, k,
+        hip.DTYPE_TO_CODE[torch.bfloat16], stream,
+    )
+    hip._C.int8_gemm_a_tiled128(
+        hip._dl(tiled_a), hip._dl(b), hip._dl(row_major),
+        hip._dl(tiled_scale_a), hip._dl(scale_b), 1, None, m, n, k,
+        hip.DTYPE_TO_CODE[torch.bfloat16], stream,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(row_major, reference)
+
+    if n % 256 == 0 and hip._has_nonduplicated_wmma():
+        # B in the large-M kernel's [N/256][K/64][256][64] order, taken by every M,
+        # with and without a bias column.
+        tiled_b = b.reshape(n // 256, 256, k // 64, 64).permute(0, 2, 1, 3).contiguous()
+        bias = torch.randn(n, device=DEV, dtype=torch.bfloat16)
+        for bias_arg in (None, bias):
+            hip._C.int8_gemm(
+                hip._dl(row_a), hip._dl(b), hip._dl(reference), hip._dl(tiled_scale_a),
+                hip._dl(scale_b), 1, None if bias_arg is None else hip._dl(bias_arg), m, n, k,
+                hip.DTYPE_TO_CODE[torch.bfloat16], stream,
+            )
+            hip._C.int8_gemm_a_tiled128(
+                hip._dl(tiled_a), hip._dl(tiled_b), hip._dl(row_major),
+                hip._dl(tiled_scale_a), hip._dl(scale_b), 1, None if bias_arg is None else hip._dl(bias_arg), m, n, k,
+                hip.DTYPE_TO_CODE[torch.bfloat16], stream, 1,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(row_major, reference)
+
+
+def test_int8_gemm_optimization_roundtrip():
+    # A resident per-channel INT8 weight is reordered in place inside its byte buffer;
+    # the layout computes the same linear for every M (the big-tile kernel takes the
+    # GEMV rows too), dequantizes to the same values, refuses to serialize the
+    # tiled form, and leaves ineligible shapes alone.
+    skip_unless_gfx12_wmma()
+    torch.manual_seed(5)
+    n, k = 1024, 1792
+    weight = QuantizedTensor.from_float(
+        torch.randn(n, k, device=DEV, dtype=torch.bfloat16), "TensorWiseINT8Layout",
+        per_channel=True, convrot=True)
+    qdata, params = weight._qdata, weight._params
+    prefix, suffix = 64, 128
+    storage = torch.full((prefix + qdata.nbytes + suffix,), 73, dtype=torch.uint8, device=DEV)
+    resident_q = storage[prefix:prefix + qdata.nbytes].view(torch.int8).view_as(qdata)
+    resident_q.copy_(qdata)
+    resident = QuantizedTensor(resident_q, "TensorWiseINT8Layout", params)
+    tiled = resident.optimize_for_gemm(storage)
+    assert tiled.data_ptr() == resident_q.data_ptr() and tiled.params.tiled
+    assert tiled.optimize_for_gemm(storage) is tiled
+    assert torch.all(storage[:prefix] == 73) and torch.all(storage[-suffix:] == 73)
+    assert not torch.equal(tiled._qdata, qdata)
+    assert torch.equal(tiled.dequantize(), weight.dequantize())
+    with pytest.raises(ValueError):
+        tiled.state_dict()
+    bias = torch.randn(n, device=DEV, dtype=torch.bfloat16)
+    for m in (1, 8, 300, 1024):
+        x = torch.randn(m, k, device=DEV, dtype=torch.bfloat16)
+        assert torch.equal(torch.nn.functional.linear(x, tiled), torch.nn.functional.linear(x, weight))
+        assert torch.equal(torch.nn.functional.linear(x, tiled, bias), torch.nn.functional.linear(x, weight, bias))
+        assert torch.equal(tiled.linear_input_act(x), weight.linear_input_act(x))
+    # A dtype mismatch decomposes linear into t()+mm, which untiles a copy and
+    # takes the row-major kernel: slower, same result.
+    assert torch.equal(torch.nn.functional.linear(x.half(), tiled), torch.nn.functional.linear(x.half(), weight))
+
+    odd = QuantizedTensor(resident_q[:n - 256 + 16], "TensorWiseINT8Layout",
+                          dataclasses.replace(params, scale=params.scale[:n - 256 + 16], orig_shape=(n - 256 + 16, k)))
+    assert odd.optimize_for_gemm(storage) is odd
 
 
 def _offset_copy(t: torch.Tensor) -> torch.Tensor:
@@ -526,8 +861,8 @@ def test_group_norm_silu_pad3d_fp32_affine_and_ncdhw_input(hip, monkeypatch):
 def test_group_norm_silu_pad3d_declined_shapes_fall_back(hip, case):
     torch.manual_seed(0)
     if case == "channels":
-        x, weight, bias = _gn_inputs(1, 96, 2, 12, 12, torch.float16)
-        groups = 32
+        x, weight, bias = _gn_inputs(1, 2056, 1, 4, 4, torch.float16)
+        groups = 8
     elif case == "groups":
         x, weight, bias = _gn_inputs(1, 2048, 1, 4, 4, torch.float16)
         groups = 2048
@@ -646,17 +981,18 @@ def test_fp16_linear_offset_vectors_and_scale_requirement(hip):
         hip.fp16_linear(x, w, b, residual=r)
 
 
-def _conv_inputs(c, k, d, h, w, ksize, with_bias=True, with_residual=False, stride=(1, 1, 1)):
+def _conv_inputs(c, k, d, h, w, ksize, with_bias=True, with_residual=False, stride=(1, 1, 1),
+                 dtype=torch.float16):
     cl = torch.channels_last_3d
-    x = torch.randn(1, c, d, h, w, dtype=torch.float16, device=DEV).contiguous(memory_format=cl)
-    weight = (torch.randn(k, c, *ksize, dtype=torch.float16, device=DEV) * 0.02).contiguous(
+    x = torch.randn(1, c, d, h, w, dtype=dtype, device=DEV).contiguous(memory_format=cl)
+    weight = (torch.randn(k, c, *ksize, dtype=dtype, device=DEV) * 0.02).contiguous(
         memory_format=cl)
-    bias = torch.randn(k, dtype=torch.float16, device=DEV) if with_bias else None
+    bias = torch.randn(k, dtype=dtype, device=DEV) if with_bias else None
     residual = None
     if with_residual:
         oshape = (1, k, (d - ksize[0]) // stride[0] + 1, (h - ksize[1]) // stride[1] + 1,
                   (w - ksize[2]) // stride[2] + 1)
-        residual = torch.randn(oshape, dtype=torch.float16, device=DEV).contiguous(memory_format=cl)
+        residual = torch.randn(oshape, dtype=dtype, device=DEV).contiguous(memory_format=cl)
     return x, weight, bias, residual
 
 
@@ -681,14 +1017,27 @@ def _conv_ref(x, weight, bias, residual, stride):
     ],
 )
 @pytest.mark.parametrize(("with_bias", "with_residual"), [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_fp16_conv3d_matches_fp32_reference(hip, c, k, d, h, w, ksize, stride, with_bias,
-                                            with_residual):
+                                            with_residual, dtype):
     torch.manual_seed(0)
-    x, weight, bias, residual = _conv_inputs(c, k, d, h, w, ksize, with_bias, with_residual, stride)
+    x, weight, bias, residual = _conv_inputs(c, k, d, h, w, ksize, with_bias, with_residual, stride,
+                                             dtype)
     got = hip._wmma_fp16_conv3d(x, weight, bias, residual, list(stride))
     assert got is not None, "the kernel declined a shape it should serve"
     assert got.is_contiguous(memory_format=torch.channels_last_3d)
     assert _rel_err(got, _conv_ref(x, weight, bias, residual, stride)) < 5e-3
+
+
+@needs_wmma
+def test_fp16_conv3d_rejects_mixed_dtypes(hip):
+    x, weight, bias, residual = _conv_inputs(128, 128, 5, 130, 130, (3, 3, 3), with_residual=True,
+                                             dtype=torch.bfloat16)
+    assert hip._wmma_fp16_conv3d(x, weight.half(), bias, residual, [1, 1, 1]) is None
+    assert hip._wmma_fp16_conv3d(x, weight, bias.half(), residual, [1, 1, 1]) is None
+    assert hip._wmma_fp16_conv3d(x, weight, bias, residual.half(), [1, 1, 1]) is None
+    with pytest.raises(ValueError, match="x's dtype"):
+        hip._wmma_fp16_conv3d(x, weight, bias, residual, [1, 1, 1], out=residual.half())
 
 
 @needs_wmma
@@ -766,9 +1115,9 @@ def test_group_norm_silu_pad3d_binding_rejects_negative_padding(hip, side):
     pads[side] = -2 if side == "front" else -4
     with pytest.raises(RuntimeError, match=f"{side} must be non-negative"):
         hip._C.group_norm_silu_pad3d(
-            hip._dl(x), None, None, hip._dl(out), None, 1, 8, 2, 4, 4, 1, 0.0,
+            hip._dl(x), None, None, hip._dl(out), None, None, 1, 8, 2, 4, 4, 1, 0.0,
             pads["left"], pads["right"], pads["top"], pads["bottom"], pads["front"], False, False,
-            hip._stream(x))
+            32, hip._stream(x))
 
 
 @needs_wmma
@@ -1238,6 +1587,40 @@ def test_w4a8_linear_chunking_does_not_change_the_result(hip, monkeypatch, n, ch
 
     assert chunked.shape == (m, n)
     assert torch.equal(chunked, one_pass)
+
+
+@pytest.mark.parametrize("act", ["gelu_tanh", "rms_norm", "swiglu", "situ"])
+@pytest.mark.parametrize("bits", [4, 6])
+@pytest.mark.parametrize("m", [1, 9, 600], ids=["gemv", "small", "prefill"])
+@needs_wmma
+def test_w4a8_linear_fuses_the_input_act(hip, monkeypatch, act, bits, m):
+    """The ConvRot quantizer applies the activation on every row count, so the
+    eager activation must never run."""
+    torch.manual_seed(0)
+    n, k = 512, 4096
+    _, (qdata, s_rel, s_channel, _, cb) = _quantize_w4a8(n, k, bits=bits)
+    w = torch.randn(k, device=DEV, dtype=torch.bfloat16)
+    if act in _GATED_ACTS:
+        x = _gated_input(act, m, k, torch.bfloat16)
+        activated = _GATED_ACTS[act](x)
+    else:
+        x = torch.randn(m, k, device=DEV, dtype=torch.bfloat16) * 3.0
+        activated = (torch.nn.functional.rms_norm(x, (k,), weight=w, eps=1e-6)
+                     if act == "rms_norm" else torch.nn.functional.gelu(x, approximate="tanh"))
+
+    ref = hip.w4a8_int8_linear(activated, qdata, s_rel, s_channel, codebook=cb)
+
+    def eager_act(x, input_act, *args):
+        assert input_act in (None, "none"), input_act
+        return x
+
+    monkeypatch.setattr(hip, "_apply_input_act", eager_act)
+    out = hip.w4a8_int8_linear(x, qdata, s_rel, s_channel, codebook=cb,
+                               input_act=act, input_act_weight=w, input_act_eps=1e-6)
+
+    assert out.shape == (m, n)
+    # the kernel evaluates the activation in fp32, the reference rounds it to bf16 first
+    assert ((out.float() - ref.float()).norm() / ref.float().norm()).item() < 0.03
 
 
 @pytest.mark.parametrize(("m", "n", "k", "group_size"),
@@ -1837,7 +2220,7 @@ def test_w6a8_linear_matches_int8_linear_on_the_decoded_weight(hip, monkeypatch,
 
 @pytest.mark.parametrize(
     ("cols", "group_size", "codebook", "match"),
-    [(3 * 512 // 8, 16, False, "packed width"),
+    [(7 * 512 // 8, 16, False, "packed width"),   # 7-bit: no such storage (3K/8 is 3-bit)
      (3 * 512 // 4, 8, False, "6-bit storage needs"),
      (3 * 512 // 4, 16, True, "no codebook")],
     ids=["width", "group", "codebook"],
@@ -2003,6 +2386,22 @@ def test_int8_dtype_dequant_empty_inputs_do_not_launch_zero_grids(hip):
     assert simple.shape == q.shape
     assert convrot.shape == q.shape
     torch.cuda.synchronize()
+
+
+def test_nvfp4_native_binding_checks_output_layout(hip):
+    qx = torch.zeros(16, 8, device=DEV, dtype=torch.uint8)
+    scale = torch.ones(1, device=DEV)
+    sx = torch.zeros(128, 4, device=DEV, dtype=torch.uint8)
+    storage = torch.empty(16 * 16 + 1, device=DEV, dtype=torch.float32)
+    for output, message in (
+        (storage[:-1].view(16, 16).T, "contiguous"),
+        (storage[1:].view(16, 16), "aligned"),
+    ):
+        with pytest.raises(RuntimeError, match=message):
+            hip._C.dequantize_nvfp4(
+                hip._dl(qx), hip._dl(scale), hip._dl(sx), hip._dl(output),
+                hip.DTYPE_TO_CODE[output.dtype], True, hip._stream(qx),
+            )
 
 
 def test_fp8_quantize_dequantize_roundtrip():
@@ -2247,6 +2646,26 @@ def test_rms_rope_matches_eager(split_half, freqs_dtype, shape, freqs_shape):
     torch.testing.assert_close(out_k.float(), ref_k.float(), rtol=2e-2, atol=2e-2)
     # The fused and single-tensor entries are the same launch with k dropped.
     assert torch.equal(out_one, out_q)
+
+
+def test_rms_rope_static_bf16_types_matches_eager(hip):
+    torch.manual_seed(1)
+    shape = (2, 8, 128, 128)
+    q = torch.randn(shape, device=DEV, dtype=torch.bfloat16)
+    k = torch.randn(shape, device=DEV, dtype=torch.bfloat16)
+    freqs = torch.randn(
+        (1, 1, 128, 64, 2, 2), device=DEV, dtype=torch.float32
+    )
+    q_scale = torch.randn(128, device=DEV, dtype=torch.bfloat16)
+    k_scale = torch.randn(128, device=DEV, dtype=torch.bfloat16)
+
+    with ck.use_backend("hip"):
+        out_q, out_k = ck.rms_rope(q, k, freqs, q_scale, k_scale)
+    with ck.use_backend("eager"):
+        ref_q, ref_k = ck.rms_rope(q, k, freqs, q_scale, k_scale)
+
+    torch.testing.assert_close(out_q.float(), ref_q.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out_k.float(), ref_k.float(), rtol=2e-2, atol=2e-2)
 
 
 def _partial_rotary_reference(x, freqs, scale, epsilon, rot_dim):
@@ -3146,15 +3565,15 @@ def test_convrot_falls_back_to_eager_past_the_lds_bound(hip, dtype):
         )
 
 
-def test_convrot_spill_rotated_dtype_must_match_x(hip):
-    """spill_rotated is written as RowT derived from x; dtype must match."""
+def test_convrot_spill_rotated_must_match_input_dtype(hip):
+    """The two-pass path preserves the fused row-buffer rounding contract."""
     m, k = 2, 256
-    x = torch.randn(m, k, device=DEV, dtype=torch.float32)
+    x = torch.randn(m, k, device=DEV, dtype=torch.bfloat16)
     q = torch.zeros(m, k, dtype=torch.int8, device=DEV)
     scales = torch.zeros(m, dtype=torch.float32, device=DEV)
-    spill_rotated = torch.empty(m, k, dtype=torch.bfloat16, device=DEV)
+    spill_rotated = torch.empty(m, k, dtype=torch.float32, device=DEV)
     spill_partials = torch.empty(m, k // 256, dtype=torch.float32, device=DEV)
-    with pytest.raises(RuntimeError, match="spill_rotated dtype must match x"):
+    with pytest.raises(RuntimeError, match="spill_rotated"):
         hip._C.quantize_int8_convrot(
             hip._dl(x),
             hip._dl(q),
@@ -3169,12 +3588,150 @@ def test_convrot_spill_rotated_dtype_must_match_x(hip):
         )
 
 
+@pytest.mark.parametrize(
+    "operand_name",
+    ["x", "norm_weight", "modulation_scale", "q", "scales"],
+)
+def test_rms_modulated_convrot_binding_rejects_noncontiguous_operand(
+    hip, operand_name
+):
+    """The raw-pointer kernel accepts only the packed layout it indexes."""
+    m, k = 2, 256
+    operands = {
+        "x": torch.empty(m, k, device=DEV, dtype=torch.bfloat16),
+        "norm_weight": torch.empty(k, device=DEV, dtype=torch.bfloat16),
+        "modulation_scale": torch.empty(k, device=DEV, dtype=torch.bfloat16),
+        "q": torch.empty(m, k, device=DEV, dtype=torch.int8),
+        "scales": torch.empty(m, device=DEV, dtype=torch.float32),
+    }
+    operand = operands[operand_name]
+    if operand.ndim == 1:
+        operand = torch.empty(
+            operand.numel() * 2, device=DEV, dtype=operand.dtype
+        )[::2]
+    else:
+        operand = torch.empty(
+            operand.shape[0], operand.shape[1] * 2,
+            device=DEV, dtype=operand.dtype,
+        )[:, ::2]
+    assert operand.shape == operands[operand_name].shape
+    assert not operand.is_contiguous()
+    operands[operand_name] = operand
+
+    with pytest.raises(RuntimeError, match=f"{operand_name} must be contiguous"):
+        hip._C.quantize_int8_convrot_rms_modulated_fused_stats(
+            hip._dl(operands["x"]),
+            hip._dl(operands["norm_weight"]),
+            hip._dl(operands["modulation_scale"]),
+            hip._dl(operands["q"]),
+            hip._dl(operands["scales"]),
+            m,
+            k,
+            256,
+            1.0e-5,
+            hip._stream(operands["x"]),
+        )
+
+
 @needs_wmma
 def test_convrot_int8_needs_spill_probe(hip):
     in_code = hip.DTYPE_TO_CODE[torch.bfloat16]
     with torch.cuda.device(DEV):
         assert not hip._C.convrot_int8_needs_spill(4128, 10240, in_code)
         assert hip._C.convrot_int8_needs_spill(4128, 32768, in_code)
+
+
+@needs_wmma
+def test_convrot_wide_global_is_exact_to_fused_lds(hip):
+    """The global-spill implementation matches the fused-LDS one row for row."""
+    torch.manual_seed(37)
+    m, k = 96, 24576
+    in_code = hip.DTYPE_TO_CODE[torch.bfloat16]
+    with torch.cuda.device(DEV):
+        # 96 rows of this width take the global path; 64 fit the one-wave
+        # fused-LDS schedule.
+        assert hip._C.convrot_int8_needs_spill(m, k, in_code)
+        assert not hip._C.convrot_int8_needs_spill(64, k, in_code)
+    x = torch.randn(m, k, device=DEV, dtype=torch.bfloat16)
+    global_q = torch.empty(m, k, device=DEV, dtype=torch.int8)
+    global_scales = torch.empty(m, device=DEV, dtype=torch.float32)
+    fused_q = torch.empty_like(global_q)
+    fused_scales = torch.empty_like(global_scales)
+    spill_rotated = torch.empty(m, k, device=DEV, dtype=x.dtype)
+    spill_partials = torch.empty(m, k // 256, device=DEV, dtype=torch.float32)
+
+    hip._C.quantize_int8_convrot(
+        hip._dl(x), hip._dl(global_q), hip._dl(global_scales),
+        hip._dl(spill_rotated), hip._dl(spill_partials), m, k, 256, 0,
+        hip._stream(x),
+    )
+    # ConvRot is row-independent, so two launches below 96 rows, which take
+    # the fused-LDS schedule, form a reference for the same 96 rows.
+    for start, end in ((0, 64), (64, m)):
+        hip._C.quantize_int8_convrot(
+            hip._dl(x[start:end]), hip._dl(fused_q[start:end]),
+            hip._dl(fused_scales[start:end]), hip._dl(spill_rotated),
+            hip._dl(spill_partials), end - start, k, 256, 0,
+            hip._stream(x),
+        )
+    torch.cuda.synchronize()
+
+    assert torch.equal(global_q, fused_q)
+    assert torch.equal(global_scales, fused_scales)
+
+
+@needs_wmma
+@pytest.mark.parametrize("tiled", [False, True])
+def test_convrot_wide_spill_chunks_are_exact(hip, monkeypatch, tiled):
+    """Bounded row chunks write into the caller's q and scales in place."""
+    torch.manual_seed(41)
+    m, k = 257, 32768
+    in_code = hip.DTYPE_TO_CODE[torch.bfloat16]
+    x = torch.randn(m, k, device=DEV, dtype=torch.bfloat16)
+    assert hip._convrot_int8_needs_spill(m, k, in_code, x.device)
+    expected_q = torch.empty(m, k, device=DEV, dtype=torch.int8)
+    expected_scales = torch.empty(m, device=DEV, dtype=torch.float32)
+    spill_rotated = torch.empty(m, k, device=DEV, dtype=x.dtype)
+    spill_partials = torch.empty(m, k // 256, device=DEV, dtype=torch.float32)
+
+    hip._C.quantize_int8_convrot(
+        hip._dl(x), hip._dl(expected_q), hip._dl(expected_scales),
+        hip._dl(spill_rotated), hip._dl(spill_partials), m, k, 256, 1,
+        hip._stream(x),
+    )
+    # 190 rows fit this cap, so the call runs two chunks of 129 and 128 rows;
+    # the second chunk's scales slice starts at a 4-byte (not 16-byte) offset.
+    # Tiled output uses whole-tile chunks followed by a one-row tail instead.
+    monkeypatch.setattr(hip, "_CONVROT_SPILL_WORKSPACE_BYTES", 12 << 20)
+    actual_q, actual_scales = hip._rotate_quant_int8(x, 256, "gelu_tanh", tiled_output=tiled)
+    if tiled:
+        actual_q = actual_q.reshape(-1, k // 128, 128, 128).permute(0, 2, 1, 3).reshape(-1, k)[:m]
+    torch.cuda.synchronize()
+
+    assert torch.equal(actual_q, expected_q)
+    assert torch.equal(actual_scales, expected_scales)
+
+
+def test_convrot_spill_rebalancing_preserves_workspace_cap(hip, monkeypatch):
+    """A 96-row rebalance cannot merge two capacity-safe chunks into one."""
+    m, k = 96, 256
+    x = torch.empty(m, k, device=DEV, dtype=torch.bfloat16)
+    workspace_per_row = x.element_size() * k + 4 * (k // 256)
+    workspace_bytes = 95 * workspace_per_row
+    launched_rows = []
+
+    monkeypatch.setattr(hip, "_CONVROT_SPILL_WORKSPACE_BYTES", workspace_bytes)
+    monkeypatch.setattr(hip, "_convrot_int8_needs_spill", lambda *_: True)
+    monkeypatch.setattr(
+        hip._C,
+        "quantize_int8_convrot",
+        lambda *args: launched_rows.append(args[5]),
+    )
+
+    hip._rotate_quant_int8(x, 256)
+
+    assert sum(launched_rows) == m
+    assert max(launched_rows) * workspace_per_row <= workspace_bytes
 
 
 def test_convrot_lds_bound_accounts_for_row_dtype(hip):
@@ -3356,6 +3913,41 @@ def test_na3d_launcher_rejects_a_mismatched_operand(hip):
     with pytest.raises(RuntimeError, match="float16 or bfloat16"):
         hip._C.na3d(hip._dl(q.float()), hip._dl(q), hip._dl(q), hip._dl(out),
                     *extents, hip.DTYPE_TO_CODE[torch.float32], stream)
+
+
+@needs_wmma
+def test_window_attention_launcher_rejects_a_mismatched_operand(hip):
+    """q is sized with the query extents and k/v with the key-plane extents, so a
+    short k or v is caught in _C rather than read past its end."""
+    q = torch.zeros(1, 1, 3, 16, 4, 64, device=DEV, dtype=torch.bfloat16)
+    kv = torch.zeros(1, 2, 3, 16, 2, 64, device=DEV, dtype=torch.bfloat16)
+    short = torch.zeros(1, 1, 3, 16, 2, 64, device=DEV, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    code = hip.DTYPE_TO_CODE[torch.bfloat16]
+
+    def call(k_arg, v_arg, kh=(3,), kw=(5,), tq=1, tk=2, q_arg=q):
+        hip._C.window_attention(hip._dl(q_arg), hip._dl(k_arg), hip._dl(v_arg), hip._dl(out),
+                                1, tq, tk, 3, 16, 4, 2, 64, list(kh), list(kw), 2, 1, 0.125,
+                                code, 0)
+
+    for k_arg, v_arg in ((short, kv), (kv, short)):
+        with pytest.raises(RuntimeError, match="needs at least"):
+            call(k_arg, v_arg)
+    with pytest.raises(ValueError, match="1 to 8 windows"):
+        call(kv, kv, kh=(3,) * 9, kw=(5,) * 9)
+    with pytest.raises(ValueError, match="tq <= tk"):
+        call(kv, kv, tq=3)
+    # Three key planes need more k/v than q, so k/v cannot be checked against q's size.
+    with pytest.raises(RuntimeError, match="needs at least"):
+        call(kv, kv, tk=3)
+    with pytest.raises(RuntimeError, match="packed layout"):
+        call(kv.transpose(2, 3), kv)
+    with pytest.raises(RuntimeError, match="ROCm device"):
+        call(kv.cpu(), kv)
+    with pytest.raises(ValueError, match="overflow"):
+        hip._C.window_attention(hip._dl(q), hip._dl(kv), hip._dl(kv), hip._dl(out),
+                                1, 1, 2, 1 << 30, 1 << 30, 4, 2, 1 << 30, [3], [5], 2, 1,
+                                0.125, code, 0)
 
 
 # ---------------------------------------------------------------------------

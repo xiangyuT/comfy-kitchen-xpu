@@ -347,43 +347,52 @@ Fast kernel library for Diffusion inference with multiple compute backends.
 
 ## Backend Capabilities Matrix
 
-| Function                    | eager | cuda | triton | hip |
-|-----------------------------|-------|------|--------|-----|
-| `quantize_per_tensor_fp8`   | ✓     | ✓    | ✓      | ✓   |
-| `dequantize_per_tensor_fp8` | ✓     | ✓    | ✓      | ✓   |
-| `stochastic_rounding_fp8`   | ✓     | ✓    |        | ✓   |
-| `quantize_nvfp4`            | ✓     | ✓    | ✓      |     |
-| `dequantize_nvfp4`          | ✓     | ✓    | ✓      |     |
-| `scaled_mm_nvfp4`           | ✓     | ✓    |        |     |
-| `quantize_mxfp8`            | ✓     | ✓    | ✓      |     |
-| `dequantize_mxfp8`          | ✓     |      |        |     |
-| `scaled_mm_mxfp8`           | ✓     |      |        |     |
-| `adaln`                     | ✓     | ✓    | ✓      | ✓   |
-| `rms_adaln`                 | ✓     | ✓    | ✓      | ✓   |
-| `na3d`                      | ✓     | ✓    | ✓      | ✓   |
-| `na2d`                      | ✓     | ✓    | ✓      | ✓   |
-| `int8_attention`            |       | ✓    |        | ✓   |
-| `apply_rope`                | ✓     | ✓    | ✓      | ✓   |
-| `apply_rope1`               | ✓     | ✓    | ✓      | ✓   |
-| `apply_rope_split_half`     | ✓     | ✓    | ✓      | ✓   |
-| `apply_rope_split_half1`    | ✓     | ✓    | ✓      | ✓   |
-| `rms_rope`                  | ✓     | ✓    | ✓      | ✓   |
-| `rms_rope1`                 | ✓     | ✓    | ✓      | ✓   |
-| `rms_rope_split_half`       | ✓     | ✓    | ✓      | ✓   |
-| `rms_rope_split_half1`      | ✓     | ✓    | ✓      | ✓   |
-| `quantize_int8_rowwise`     | ✓     | ✓    | ✓      | ✓   |
-| `quantize_int8_tensorwise`  | ✓     | ✓    |        | ✓   |
-| `quantize_and_rotate_rowwise` | ✓   | ✓    | ✓      | ✓   |
-| `quantize_int8_convrot_weight` | ✓  | ✓    |        | ✓   |
-| `dequantize_int8_simple_dtype` | ✓  | ✓    |        | ✓   |
-| `dequantize_int8_convrot_weight_dtype` | ✓ | ✓ |    | ✓   |
-| `int8_linear`               | ✓     | ✓    | ✓      | ✓   |
-| `gemv_awq_w4a16`            | ✓     | ✓    |        | ✓   |
-| `quantize_svdquant_w4a4`    | ✓     | ✓    |        | ✓   |
-| `scaled_mm_svdquant_w4a4`   | ✓     | ✓    |        | ✓   |
-| `convrot_w4a4_linear`       | ✓     | ✓    |        | ✓   |
-| `quantize_convrot_w4a4_weight` | ✓  | ✓    |        | ✓   |
-| `dequantize_convrot_w4a4_weight` | ✓ | ✓   |        | ✓   |
+| Function                    | eager | cuda | triton | hip | ascend |
+|-----------------------------|-------|------|--------|-----|-----|
+| `quantize_per_tensor_fp8`   | ✓     | ✓    | ✓      | ✓   |     |
+| `dequantize_per_tensor_fp8` | ✓     | ✓    | ✓      | ✓   |     |
+| `stochastic_rounding_fp8`   | ✓     | ✓    |        | ✓   |     |
+| `quantize_nvfp4`            | ✓     | ✓    | ✓      |     |     |
+| `dequantize_nvfp4`          | ✓     | ✓    | ✓      | ✓   |     |
+| `scaled_mm_nvfp4`           | ✓     | ✓    |        |     |     |
+| `quantize_mxfp8`            | ✓     | ✓    | ✓      |     |     |
+| `dequantize_mxfp8`          | ✓     |      |        | ✓   |     |
+| `scaled_mm_mxfp8`           | ✓     |      |        |     |     |
+| `adaln`                     | ✓     | ✓    | ✓      | ✓   |     |
+| `rms_adaln`                 | ✓     | ✓    | ✓      | ✓   |     |
+| `na3d`                      | ✓     | ✓    | ✓      | ✓   |     |
+| `na2d`                      | ✓     | ✓    | ✓      | ✓   |     |
+| `sol_attn`                  | ✓     | ✓    |        | ✓   |     |
+| `int8_attention`            |       | ✓    |        | ✓   |     |
+| `apply_rope`                | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `apply_rope1`               | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `apply_rope_split_half`     | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `apply_rope_split_half1`    | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `rms_rope`                  | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `rms_rope1`                 | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `rms_rope_split_half`       | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `rms_rope_split_half1`      | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `quantize_int8_rowwise`     | ✓     | ✓    | ✓      | ✓   | ✓   |
+| `quantize_int8_tensorwise`  | ✓     | ✓    |        | ✓   | ✓   |
+| `quantize_and_rotate_rowwise` | ✓   | ✓    | ✓      | ✓   | ✓*  |
+| `quantize_int8_convrot_weight` | ✓  | ✓    |        | ✓   |     |
+| `dequantize_int8_simple`    | ✓     | ✓    |        | ✓   | ✓   |
+| `dequantize_int8_simple_dtype` | ✓  | ✓    |        | ✓   | ✓   |
+| `dequantize_int8_convrot_weight_dtype` | ✓ | ✓ |    | ✓   |     |
+| `int8_linear`               | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `gemv_awq_w4a16`            | ✓     | ✓    |        | ✓   |     |
+| `quantize_svdquant_w4a4`    | ✓     | ✓    |        | ✓   |     |
+| `scaled_mm_svdquant_w4a4`   | ✓     | ✓    |        | ✓   |     |
+| `convrot_w4a4_linear`       | ✓     | ✓    |        | ✓   | ✓*  |
+| `quantize_convrot_w4a4_weight` | ✓  | ✓    |        | ✓   |     |
+| `dequantize_convrot_w4a4_weight` | ✓ | ✓   |        | ✓   |     |
+| `delaunay3d`                |       | ✓    |        | ✓   |     |
+| `mesh_bvh`                  |       | ✓    |        | ✓   |     |
+| `closest_point_on_mesh`     |       | ✓    |        | ✓   |     |
+| `closest_hit_on_mesh`       |       | ✓    |        | ✓   |     |
+| `connected_components`      |       | ✓    |        | ✓   |     |
+| `edge_collapse_checks`      |       | ✓    |        | ✓   |     |
+| `min_cut`                   |       | ✓    |        | ✓   |     |
 
 Each of the eight rope entries also has an in-place form (`apply_rope_`,
 `rms_rope_split_half1_`, ...) with the same backend coverage as the row above.
@@ -429,9 +438,9 @@ tensor's own device.
 
 A request outside a kernel's domain (swizzled operands, scaling other than
 tensor-wise, a K that is not a multiple of 16) falls back to torch or eager.
-NVFP4 and MXFP8 stay on eager everywhere: RDNA has neither fp4 WMMA nor
-microscaling hardware. Set `COMFY_KITCHEN_DISABLE_HIP=1` to remove the backend
-from dispatch.
+RDNA has neither fp4 WMMA nor microscaling hardware, so NVFP4 and MXFP8 layouts
+dequantize in HIP kernels and run a regular matmul; their quantizers stay on
+eager. Set `COMFY_KITCHEN_DISABLE_HIP=1` to remove the backend from dispatch.
 
 ### Building
 
