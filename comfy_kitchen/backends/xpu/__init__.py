@@ -77,6 +77,7 @@ __all__ = [
 
 _AVAILABLE = False
 _NA3D_AVAILABLE = False
+_NA3D_WINDOWED = None
 _ERROR = None
 _NATIVE_CAPABILITIES = frozenset()
 _INT8_AVAILABLE = False
@@ -250,7 +251,8 @@ try:
         _extension = omni_xpu_kernel._load_extension()
         _AVAILABLE = True
         _native_kitchen = getattr(_extension, "kitchen", None)
-        _NA3D_AVAILABLE = callable(getattr(_native_kitchen, "na3d", None))
+        _NA3D_WINDOWED = getattr(_native_kitchen, "na3d_windowed", None)
+        _NA3D_AVAILABLE = callable(_NA3D_WINDOWED) or callable(getattr(_native_kitchen, "na3d", None))
         _GROUP_NORM_STATS3D_AVAILABLE = (
             _native_kitchen is not None
             and hasattr(_native_kitchen, "group_norm_stats3d")
@@ -880,8 +882,10 @@ def _na3d_b70_rule(kwargs):
     if q is None:
         return ValidationResult.fail("q", "missing query")
     kernel = tuple(kwargs.get("kernel_size") or ())
-    if kernel not in ((3, 5, 5), (3, 7, 7), (11, 11, 11)) or any(kwargs.get("is_causal") or ()):
-        return ValidationResult.fail("kernel_size", "unsupported neighborhood or causal mask")
+    if _NA3D_WINDOWED is None and (
+        kernel not in ((3, 5, 5), (3, 7, 7), (11, 11, 11)) or any(kwargs.get("is_causal") or ())
+    ):
+        return ValidationResult.fail("kernel_size", "installed companion only supports legacy non-causal windows")
     device_id = getattr(torch.xpu.get_device_properties(q.device), "device_id", None)
     if q.shape[-1] != 64 or device_id != 0xE223:
         return ValidationResult.fail("q", "requires Arc Pro B70 and head dimension 64")
@@ -898,12 +902,12 @@ def _na3d_b70_rule(kwargs):
 
 
 def na3d(q, k, v, kernel_size, is_causal=None, scale=None):
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    if _NA3D_WINDOWED is not None:
+        return _NA3D_WINDOWED(q, k, v, kernel_size, is_causal or (False, False, False), scale)
     if len(kernel_size) != 3 or kernel_size[1] != kernel_size[2] or any(is_causal or ()):
-        raise ValueError("B70 na3d requires a non-causal, square spatial window")
-    return _native_kitchen.na3d(
-        q, k, v, kernel_size[0], kernel_size[1],
-        q.shape[-1] ** -0.5 if scale is None else scale,
-    )
+        raise ValueError("legacy B70 na3d requires a non-causal, square spatial window")
+    return _native_kitchen.na3d(q, k, v, kernel_size[0], kernel_size[1], scale)
 
 
 def _build_constraints() -> dict[str, FunctionConstraints]:

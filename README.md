@@ -152,9 +152,11 @@ numeric limits.
 | `dequantize_w4a8_int8_weight` | |
 | `w4a8_int8_linear` | ✓ |
 
-The B70 `na3d` route uses a matching companion's native kernel for contiguous,
-64-byte-aligned BF16 Q/K/V with head dimension 64 and non-causal windows of
-`3×5×5`, `3×7×7`, or `11×11×11`. Other calls retain normal backend selection.
+The B70 `na3d` route accepts contiguous, 64-byte-aligned BF16 Q/K/V with
+head dimension 64. A companion exporting `na3d_windowed` supports positive
+per-axis window sizes and independent causal flags for time, height and width.
+Companions exporting only `na3d` retain their three non-causal windows
+(`3×5×5`, `3×7×7`, `11×11×11`).
 
 The eight RoPE functions also have in-place forms with the same XPU coverage.
 

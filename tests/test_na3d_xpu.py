@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import comfy_kitchen as ck
+from comfy_kitchen.backends import xpu
 from comfy_kitchen.registry import registry
 from tests.test_na import _ref_na3d
 
@@ -12,11 +13,21 @@ pytestmark = [
     pytest.mark.xpu,
     pytest.mark.skipif(
         not torch.xpu.is_available()
-        or torch.xpu.get_device_properties().device_id != 0xE223
-        or "na3d" not in ck.list_backends().get("xpu", {}).get("capabilities", ()),
-        reason="requires B70 and the matching native na3d companion",
+        or torch.xpu.get_device_properties().device_id != 0xE223,
+        reason="requires Arc Pro B70",
     ),
 ]
+
+
+@pytest.fixture(scope="module")
+def native_kitchen():
+    omni = pytest.importorskip("omni_xpu_kernel")
+    if not omni.is_available():
+        pytest.skip("companion native extension unavailable")
+    native = getattr(omni._load_extension(), "kitchen", None)
+    if not callable(getattr(native, "na3d", None)):
+        pytest.skip("companion predates native na3d")
+    return native
 
 
 @pytest.mark.parametrize("shape,window,scale", [
@@ -25,7 +36,7 @@ pytestmark = [
     ((1, 5, 6, 9, 3, 64), (3, 7, 7), 1.0),
     ((1, 13, 12, 15, 1, 64), (11, 11, 11), 1.0),
 ])
-def test_b70_na3d_matches_windows(shape, window, scale):
+def test_b70_na3d_matches_windows(native_kitchen, shape, window, scale):
     generator = torch.Generator().manual_seed(32)
     inputs = [torch.randn(shape, generator=generator, dtype=torch.bfloat16) for _ in range(3)]
     q, k, v = [a.to("xpu") for a in inputs]
@@ -36,7 +47,45 @@ def test_b70_na3d_matches_windows(shape, window, scale):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0.02, atol=0.02)
 
 
-@pytest.mark.parametrize("case", ["causal", "window", "dtype", "head_dim", "strides", "alignment"])
+@pytest.mark.parametrize("window,causal", [
+    ((1, 3, 5), (False, False, False)),
+    ((5, 2, 13), (False, False, False)),
+    ((2, 3, 14), (False, False, False)),
+    ((4, 7, 18), (False, False, False)),
+    ((3, 2, 33), (False, False, False)),
+    ((101, 2, 67), (True, False, False)),
+    ((3, 5, 7), (False, True, False)),
+    ((2, 3, 14), (False, False, True)),
+    ((3, 4, 33), (True, True, True)),
+])
+def test_b70_na3d_general_windows(native_kitchen, window, causal):
+    # Wide enough for full and ragged K/V blocks; T/H/W also have partial query tiles.
+    shape = (2, 3, 4, 39, 2, 64)
+    generator = torch.Generator().manual_seed(991)
+    inputs = [torch.randn(shape, generator=generator, dtype=torch.bfloat16) for _ in range(3)]
+    q, k, v = [tensor.to("xpu") for tensor in inputs]
+    params = dict(q=q, k=k, v=v, kernel_size=list(window), is_causal=list(causal), scale=0.125)
+    if not callable(getattr(native_kitchen, "na3d_windowed", None)):
+        pytest.skip("requires a companion with per-axis na3d")
+    assert registry.get_capable_backend("na3d", params) == "xpu"
+    actual = ck.na3d(**params).cpu()
+    expected = _ref_na3d(*inputs, window, causal, 0.125)
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+
+
+def test_b70_na3d_legacy_companion_window_dispatch(native_kitchen, monkeypatch):
+    monkeypatch.setattr(xpu, "_NA3D_WINDOWED", None)
+    q = torch.randn((1, 2, 3, 5, 1, 64), device="xpu", dtype=torch.bfloat16)
+    params = dict(q=q, k=q, v=q, kernel_size=[3, 5, 5], is_causal=[False]*3, scale=1.0)
+    assert registry.get_capable_backend("na3d", params) == "xpu"
+    host_q = q.cpu()
+    expected = _ref_na3d(host_q, host_q, host_q, [3, 5, 5], [False]*3, 1.0)
+    torch.testing.assert_close(ck.na3d(**params).cpu(), expected, rtol=0.02, atol=0.02)
+    assert registry.get_capable_backend("na3d", dict(params, kernel_size=[3, 5, 7])) == "eager"
+    assert registry.get_capable_backend("na3d", dict(params, is_causal=[True, False, False])) == "eager"
+
+
+@pytest.mark.parametrize("case", ["dtype", "head_dim", "strides", "alignment"])
 def test_b70_na3d_preserves_fallback(case):
     dtype = torch.float32 if case == "dtype" else torch.bfloat16
     shape = (1, 3, 4, 4, 2, 32 if case == "head_dim" else 64)
@@ -46,8 +95,8 @@ def test_b70_na3d_preserves_fallback(case):
         k = k.transpose(2, 3)
     if case == "alignment":
         v = torch.randn(v.numel() + 1, device="xpu", dtype=dtype)[1:].view(shape)
-    params = dict(q=q, k=k, v=v, kernel_size=[5, 5, 5] if case == "window" else [11]*3,
-                  is_causal=[case == "causal", False, False], scale=1.0)
+    params = dict(q=q, k=k, v=v, kernel_size=[11]*3,
+                  is_causal=[False]*3, scale=1.0)
     assert registry.get_capable_backend("na3d", params) == "eager"
     with ck.use_backend("eager"):
         expected = ck.na3d(**params)
