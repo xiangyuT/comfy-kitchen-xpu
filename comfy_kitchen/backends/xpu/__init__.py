@@ -9,7 +9,7 @@ import torch
 from comfy_kitchen.allocation import allocation_context
 from comfy_kitchen.backends._activations import apply_input_act as _apply_input_act
 from comfy_kitchen.constraints import (
-    ExactDims, FunctionConstraints, ParamConstraint, ValidationResult, sol_attn_common_call_rule,
+    ExactDims, FunctionConstraints, ParamConstraint, ValidationResult, na3d_common_call_rule, sol_attn_common_call_rule,
     with_out_param,
 )
 from comfy_kitchen.registry import registry
@@ -18,6 +18,7 @@ from .w4a8_int8 import native_call_rule as _w4a8_native_call_rule
 from .w4a8_int8 import w4a8_int8_linear
 
 __all__ = [
+    "na3d",
     "sol_attn",
     "sol_attn_chunked",
     "adaln",
@@ -75,6 +76,7 @@ __all__ = [
 ]
 
 _AVAILABLE = False
+_NA3D_AVAILABLE = False
 _ERROR = None
 _NATIVE_CAPABILITIES = frozenset()
 _INT8_AVAILABLE = False
@@ -248,6 +250,7 @@ try:
         _extension = omni_xpu_kernel._load_extension()
         _AVAILABLE = True
         _native_kitchen = getattr(_extension, "kitchen", None)
+        _NA3D_AVAILABLE = callable(getattr(_native_kitchen, "na3d", None))
         _GROUP_NORM_STATS3D_AVAILABLE = (
             _native_kitchen is not None
             and hasattr(_native_kitchen, "group_norm_stats3d")
@@ -872,6 +875,37 @@ def _modulated_int8_call_rule(kwargs):
     return ValidationResult.ok()
 
 
+def _na3d_b70_rule(kwargs):
+    q = kwargs.get("q")
+    if q is None:
+        return ValidationResult.fail("q", "missing query")
+    kernel = tuple(kwargs.get("kernel_size") or ())
+    if kernel not in ((3, 5, 5), (3, 7, 7), (11, 11, 11)) or any(kwargs.get("is_causal") or ()):
+        return ValidationResult.fail("kernel_size", "unsupported neighborhood or causal mask")
+    device_id = getattr(torch.xpu.get_device_properties(q.device), "device_id", None)
+    if q.shape[-1] != 64 or device_id != 0xE223:
+        return ValidationResult.fail("q", "requires Arc Pro B70 and head dimension 64")
+    batch, frames, height, width, heads, _ = q.shape
+    if width > 2**24 or heads > 2**17 or max(batch, frames, height) >= 2**31 - 1:
+        return ValidationResult.fail("q", "dimensions exceed native surface limits")
+    for name in ("q", "k", "v"):
+        tensor = kwargs.get(name)
+        if tensor is None:
+            return ValidationResult.fail(name, "missing attention input")
+        if not tensor.is_contiguous() or tensor.data_ptr() % 64:
+            return ValidationResult.fail(name, "requires contiguous, 64-byte-aligned storage")
+    return ValidationResult.ok()
+
+
+def na3d(q, k, v, kernel_size, is_causal=None, scale=None):
+    if len(kernel_size) != 3 or kernel_size[1] != kernel_size[2] or any(is_causal or ()):
+        raise ValueError("B70 na3d requires a non-causal, square spatial window")
+    return _native_kitchen.na3d(
+        q, k, v, kernel_size[0], kernel_size[1],
+        q.shape[-1] ** -0.5 if scale is None else scale,
+    )
+
+
 def _build_constraints() -> dict[str, FunctionConstraints]:
     xpu = frozenset({"xpu"})
     floats = frozenset({torch.float32, torch.float16, torch.bfloat16})
@@ -1319,6 +1353,13 @@ def _build_constraints() -> dict[str, FunctionConstraints]:
                     default_devices=xpu,
                 ),
             }
+        )
+    if _NA3D_AVAILABLE:
+        tensor = ParamConstraint(dtypes=frozenset({torch.bfloat16}), shape_rules=(ExactDims(6),))
+        capabilities["na3d"] = FunctionConstraints(
+            params={name: tensor for name in ("q", "k", "v")},
+            default_devices=xpu,
+            call_rules=(na3d_common_call_rule, _na3d_b70_rule),
         )
     if _SOL_AVAILABLE:
         capabilities["sol_attn"] = FunctionConstraints(

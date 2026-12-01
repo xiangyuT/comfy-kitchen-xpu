@@ -107,7 +107,7 @@ numeric limits.
 | `scaled_mm_mxfp8` | |
 | `adaln` | ✓ |
 | `rms_adaln` | ✓ |
-| `na3d` | |
+| `na3d` | ✓ |
 | `na2d` | |
 | `sol_attn` | ✓ |
 | `int8_attention` | |
@@ -151,6 +151,10 @@ numeric limits.
 | `quantize_w4a8_int8_weight` | |
 | `dequantize_w4a8_int8_weight` | |
 | `w4a8_int8_linear` | ✓ |
+
+The B70 `na3d` route uses a matching companion's native kernel for contiguous,
+64-byte-aligned BF16 Q/K/V with head dimension 64 and non-causal windows of
+`3×5×5`, `3×7×7`, or `11×11×11`. Other calls retain normal backend selection.
 
 The eight RoPE functions also have in-place forms with the same XPU coverage.
 
