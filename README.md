@@ -158,6 +158,11 @@ per-axis window sizes and independent causal flags for time, height and width.
 Companions exporting only `na3d` retain their three non-causal windows
 (`3×5×5`, `3×7×7`, `11×11×11`).
 
+With a matching Sol companion, `sol_attn` accepts a longer key/value sequence.
+`q_offset` locates the first query within the keys. `sol_attn_chunked` accepts
+BF16 or FP16 projection chunks and uses interleaved rotary pairs when
+`rope_split_half=False`.
+
 The eight RoPE functions also have in-place forms with the same XPU coverage.
 
 The `zero_pad`/`out`/strided-view forms for Conv3D and GroupNorm remain

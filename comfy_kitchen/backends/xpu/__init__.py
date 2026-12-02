@@ -883,6 +883,15 @@ def _modulated_int8_call_rule(kwargs):
     return ValidationResult.ok()
 
 
+def _sol_native_shape_rule(kwargs):
+    q, k = kwargs.get("q"), kwargs.get("k")
+    if q is not None and k is not None and q.shape[1] != k.shape[1]:
+        probe = getattr(_sol, "supports_rectangular", None)
+        if not callable(probe) or not probe():
+            return ValidationResult.fail("k", "installed Sol companion requires equal query and key lengths")
+    return ValidationResult.ok()
+
+
 def _na3d_b70_rule(kwargs):
     q = kwargs.get("q")
     if q is None:
@@ -1378,7 +1387,7 @@ def _build_constraints() -> dict[str, FunctionConstraints]:
                 shape_rules=(ExactDims(4),),
             ) for name in ("q", "k", "v")},
             default_devices=xpu,
-            call_rules=(sol_attn_common_call_rule,),
+            call_rules=(sol_attn_common_call_rule, _sol_native_shape_rule,),
         )
     return capabilities
 
