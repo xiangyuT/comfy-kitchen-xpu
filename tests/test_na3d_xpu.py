@@ -1,5 +1,7 @@
 """B70 neighborhood attention parity and dispatch coverage."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -25,8 +27,8 @@ def native_kitchen():
     if not omni.is_available():
         pytest.skip("companion native extension unavailable")
     native = getattr(omni._load_extension(), "kitchen", None)
-    if not callable(getattr(native, "na3d", None)):
-        pytest.skip("companion predates native na3d")
+    if not any(callable(getattr(native, name, None)) for name in ("na3d", "na3d_windowed")):
+        pytest.skip("companion has no native na3d entry point")
     return native
 
 
@@ -74,7 +76,12 @@ def test_b70_na3d_general_windows(native_kitchen, window, causal):
 
 
 def test_b70_na3d_legacy_companion_window_dispatch(native_kitchen, monkeypatch):
-    monkeypatch.setattr(xpu, "_NA3D_WINDOWED", None)
+    if not callable(getattr(native_kitchen, "na3d", None)):
+        pytest.skip("requires the legacy na3d entry point")
+    companion = SimpleNamespace(na3d=native_kitchen.na3d, na3d_windowed=False)
+    legacy, windowed = xpu._probe_na3d(companion)
+    monkeypatch.setattr(xpu, "_NA3D_LEGACY", legacy)
+    monkeypatch.setattr(xpu, "_NA3D_WINDOWED", windowed)
     q = torch.randn((1, 2, 3, 5, 1, 64), device="xpu", dtype=torch.bfloat16)
     params = dict(q=q, k=q, v=q, kernel_size=[3, 5, 5], is_causal=[False]*3, scale=1.0)
     assert registry.get_capable_backend("na3d", params) == "xpu"
