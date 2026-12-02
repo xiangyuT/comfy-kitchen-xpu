@@ -1,4 +1,4 @@
-"""ConvRot W4A4 implementation using omni native rotation and INT8 GEMM."""
+"""ConvRot W4A4 implementation using omni native rotation and packed INT4 or INT8 GEMM."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import torch
 from omni_xpu_kernel import int8, svdq
 
 from comfy_kitchen.backends.eager import convrot_w4a4 as eager_convrot
+
+from . import _CONVROT_W4A4_DPAS
 
 _QUANT_GROUP_SIZE = 64
 
@@ -84,6 +86,13 @@ def convrot_w4a4_linear(
     x2d = x.reshape(-1, x.shape[-1]).contiguous()
     rotated = int8._get_native().rotate_convrot(x2d, convrot_groupsize)
     if linear_dtype == "int4":
+        if _CONVROT_W4A4_DPAS is not None and not (
+            torch.is_grad_enabled()
+            and (x.requires_grad or wscales.requires_grad or (bias is not None and bias.requires_grad))
+        ):
+            output = _CONVROT_W4A4_DPAS(rotated, qweight, wscales, bias)
+            if output is not None:
+                return output.reshape(*original_shape[:-1], qweight.shape[0])
         packed_act, xscale = eager_convrot.quantize_signed_int4_rowwise(rotated)
         qact = svdq.unpack_int4(packed_act.view(torch.uint8), signed=True)
     else:

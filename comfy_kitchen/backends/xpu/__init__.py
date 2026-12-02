@@ -76,6 +76,7 @@ __all__ = [
 ]
 
 _AVAILABLE = False
+_CONVROT_W4A4_DPAS = None
 _NA3D_LEGACY = None
 _NA3D_WINDOWED = None
 _ERROR = None
@@ -240,6 +241,17 @@ _REQUIRED_NATIVE_INT8_OPS = frozenset(
 )
 
 
+def supports_convrot_w4a4_dpas(device):
+    """Whether this device and companion can dispatch signed INT4 ConvRot."""
+    return (
+        _CONVROT_W4A4_DPAS is not None
+        and _CONVROT_NATIVE_AVAILABLE
+        and _SVDQ_AVAILABLE
+        and torch.device(device).type == "xpu"
+        and getattr(torch.xpu.get_device_properties(device), "device_id", None) == 0xE223
+    )
+
+
 def _probe_na3d(native_kitchen):
     legacy = getattr(native_kitchen, "na3d", None)
     windowed = getattr(native_kitchen, "na3d_windowed", None)
@@ -258,6 +270,8 @@ try:
         _extension = omni_xpu_kernel._load_extension()
         _AVAILABLE = True
         _native_kitchen = getattr(_extension, "kitchen", None)
+        dpas = getattr(_native_kitchen, "try_convrot_w4a4_dpas", None)
+        _CONVROT_W4A4_DPAS = dpas if callable(dpas) else None
         _NA3D_LEGACY, _NA3D_WINDOWED = _probe_na3d(_native_kitchen)
         _GROUP_NORM_STATS3D_AVAILABLE = (
             _native_kitchen is not None

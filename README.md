@@ -176,6 +176,11 @@ without gated quantization use device-side Torch activation preparation.
 Linear dispatch still follows the packed-decode requirements below. Backend
 overrides continue to apply.
 
+On Arc Pro B70 with a matching companion, `convrot_w4a4_linear` uses signed
+INT4 DPAS for packed ConvRot weights and FP16/BF16 inputs with
+`linear_dtype="int4"`. Other supported layouts and older companions use the
+existing INT8 GEMM path.
+
 ### Decode APIs
 
 `QuantizedTensor.linear_input_act` accepts the upstream input activation and
