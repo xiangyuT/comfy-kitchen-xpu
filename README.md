@@ -93,8 +93,8 @@ A ✓ marks a native XPU route for eligible inputs with a matching
 `omni_xpu_kernel` companion. An empty XPU cell means the function has no
 native XPU route. [Upstream per-function matrix](https://github.com/Comfy-Org/comfy-kitchen#backend-capabilities-matrix)
 
-| Function | xpu | Coverage |
-| --- | --- | --- |
+| Function | xpu |
+| --- | --- |
 | `quantize_per_tensor_fp8` | ✓ |
 | `dequantize_per_tensor_fp8` | ✓ |
 | `stochastic_rounding_fp8` | ✓ |
@@ -107,9 +107,9 @@ native XPU route. [Upstream per-function matrix](https://github.com/Comfy-Org/co
 | `adaln` | ✓ |
 | `rms_adaln` | ✓ |
 | `na3d` | ✓ |
-| `na2d` | ✓ | Uses B70 `na3d_windowed` through `na3d` with a singleton time axis. The same BF16, head-dimension and storage requirements apply. |
-| `window_attention` | | Eager window attention on XPU. |
-| `sol_attn` | ✓ | BF16/FP16, head dimension 128. A rectangular-capable companion supports `Tk ≥ Tq` and `0 ≤ q_offset ≤ Tk − Tq`. `block_len` and `coarse_gate` require equal lengths. |
+| `na2d` | ✓ |
+| `window_attention` | |
+| `sol_attn` | ✓ |
 | `int8_attention` | |
 | `apply_rope` | ✓ |
 | `apply_rope1` | ✓ |
@@ -138,7 +138,7 @@ native XPU route. [Upstream per-function matrix](https://github.com/Comfy-Org/co
 | `group_norm_silu_pad3d` | ✓ |
 | `gated_delta_decode_fused` | ✓ |
 | `deltanet_conv_step` | ✓ |
-| `sol_attn_chunked` | ✓ | BF16/FP16 QKV chunks in `[M, 3×H×128]` or `[1, M, 3×H×128]` with a matching companion. Supports split-half and interleaved RoPE (`rope_split_half=False`). |
+| `sol_attn_chunked` | ✓ |
 | `svdquant_w4a16_linear` | ✓ |
 | `dequantize_gguf` | ✓ |
 | `prequantize_int8_attention` | |
@@ -148,24 +148,34 @@ native XPU route. [Upstream per-function matrix](https://github.com/Comfy-Org/co
 | `flash_attention_decode_step_merge` | ✓ |
 | `gated_delta_decode_deferred` | ✓ |
 | `deltanet_conv_step_deferred` | ✓ |
-| `quantize_w4a8_int8_weight` | | Eager weight preparation for W3/W4/W5/W6. |
-| `dequantize_w4a8_int8_weight` | | Eager weight dequantization for W3/W4/W5/W6. |
-| `w4a8_int8_linear` | ✓ | Symmetric W3A8/W4A8/W5A8 packed GEMV for 1–8 rows with the corresponding companion capability. W6A8 and larger row counts use weight expansion and native INT8 linear. |
+| `quantize_w4a8_int8_weight` | |
+| `dequantize_w4a8_int8_weight` | |
+| `w4a8_int8_linear` | ✓ |
 
 The B70 `na3d` route accepts contiguous, 64-byte-aligned BF16 Q/K/V with
 head dimension 64. A companion exporting `na3d_windowed` supports positive
 per-axis window sizes and independent causal flags for time, height and width.
 Companions exporting only `na3d` retain their three non-causal windows
-(`3×5×5`, `3×7×7`, `11×11×11`).
+(`3×5×5`, `3×7×7`, `11×11×11`). On B70, `na2d` uses `na3d_windowed`
+through `na3d` with a singleton time axis and the same input requirements.
+`window_attention` uses the eager backend on XPU.
 
-For `sol_attn`, `q_offset` is the index of the first query in the key sequence.
-With an older square-only companion, rectangular calls use the eager backend.
+The native `sol_attn` route accepts BF16/FP16 inputs with head dimension 128.
+With a rectangular-capable companion, the key length `Tk` can exceed the query
+length `Tq`. The first query starts at `0 ≤ q_offset ≤ Tk − Tq` in the key
+sequence. `block_len` and `coarse_gate` require equal lengths. Rectangular calls
+use eager with an older square-only companion.
+
+With a matching companion, `sol_attn_chunked` accepts BF16/FP16 QKV chunks
+of shape `[M, 3×H×128]` or `[1, M, 3×H×128]`. It uses split-half RoPE by
+default and interleaved pairs when `rope_split_half=False`.
 
 The eight RoPE functions also have in-place forms with the same XPU coverage.
 
 The `zero_pad`/`out`/strided-view forms for Conv3D and GroupNorm remain
-available. W3A8, W4A8, W5A8 and W6A8 use the upstream packed layout and quantization
-contract. Native capabilities depend on the installed companion wheel.
+available. W3A8, W4A8, W5A8 and W6A8 use the eager implementation for weight
+quantization and dequantization. The native linear routes are described under
+[Decode APIs](#decode-apis).
 Use `ck.list_backends()["xpu"]["capabilities"]` for registry operators and the
 decode APIs' `is_available` functions for their separate native entry points.
 
