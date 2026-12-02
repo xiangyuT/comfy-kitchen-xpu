@@ -1,10 +1,11 @@
-"""Grouped 4/6-bit storage through native XPU linear and QuantizedTensor."""
+"""Grouped low-bit storage through native XPU linear and QuantizedTensor."""
 
 import pytest
 import torch
 
 import comfy_kitchen as ck
 from comfy_kitchen.backends.eager import w4a8_int8 as eager
+from comfy_kitchen.registry import registry
 from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
 
 
@@ -55,7 +56,7 @@ def test_quantized_linear_input_act_and_residual(bits, rows, activation, monkeyp
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("bits", [4, 6])
+@pytest.mark.parametrize("bits", [3, 4, 5, 6])
 def test_packed_records_move_to_canonical_xpu_storage(bits):
     from comfy_kitchen.tensor.w4a8_packed import default_w4a8_codebook, w4a8_mma_record_bytes
 
@@ -293,3 +294,27 @@ def test_decode_missing_packed_companion_fails_explicitly(monkeypatch):
             torch.zeros(7, 128, device="xpu", dtype=torch.int8),
             torch.ones(7, 16, device="xpu"), torch.ones(7, device="xpu"),
         )
+
+
+@pytest.mark.parametrize("bits", [3, 5])
+@pytest.mark.parametrize("rows", [1, 8, 9])
+def test_multiplane_linear_dispatch(bits, rows):
+    torch.manual_seed(41 + bits)
+    w = torch.randn(32, 256, device="xpu", dtype=torch.bfloat16)
+    x = torch.randn(rows, 256, device="xpu", dtype=torch.bfloat16)
+    q, sr, sc, corr, cb = ck.quantize_w4a8_int8_weight(w, bits=bits, group_size=16)
+    assert q.shape == (32, 256 * bits // 8) and corr is None
+    assert (cb is None) if bits == 5 else cb.shape == (8,)
+    args = dict(x=x, qdata=q, s_rel=sr, s_channel=sc, codebook=cb, group_size=16,
+                convrot_groupsize=256, out_dtype=torch.bfloat16)
+    assert registry.get_capable_backend("w4a8_int8_linear", args) == "xpu"
+    with ck.use_backend("eager"):
+        ref = ck.w4a8_int8_linear(**args)
+    got = ck.w4a8_int8_linear(**args)
+    torch.testing.assert_close(got, ref, rtol=.009, atol=.04)
+    params = AsymW4A8Int8Layout.Params(scale=sr, s_channel=sc, codebook=cb, correction=None,
+                                        orig_dtype=w.dtype, orig_shape=tuple(w.shape),
+                                        group_size=16, convrot_groupsize=256)
+    qt = QuantizedTensor(q, "AsymW4A8Int8Layout", params)
+    assert AsymW4A8Int8Layout.bits(qt) == bits
+    torch.testing.assert_close(torch.nn.functional.linear(x, qt), got, rtol=0, atol=0)

@@ -161,7 +161,7 @@ Companions exporting only `na3d` retain their three non-causal windows
 The eight RoPE functions also have in-place forms with the same XPU coverage.
 
 The `zero_pad`/`out`/strided-view forms for Conv3D and GroupNorm remain
-available. W4A8 and W6A8 use the upstream packed layout and quantization
+available. W3A8, W4A8, W5A8 and W6A8 use the upstream packed layout and quantization
 contract. Native capabilities depend on the installed companion wheel.
 Use `ck.list_backends()["xpu"]["capabilities"]` for registry operators and the
 decode APIs' `is_available` functions for their separate native entry points.
@@ -345,6 +345,9 @@ revision/version and XPU target.
   `int8.supports_w4a8_linear_prequantized()` before using it directly.
   W4A8 decode on the XPU backend reports unsupported layouts, group-scale
   dtypes and missing packed-decode companions explicitly.
+  A companion advertising 3 or 5 through `int8.supports_w4a8_packed_bits(bits)`
+  also decodes that format directly for one to eight rows. Older companions
+  can run those widths through ordinary INT8 linear after weight expansion.
   Asymmetric correction retains eager. W6A8, prefill and requantization keep
   their established preparation paths.
 - Native wheels are CPython-, Torch-ABI-, and target-specific.
