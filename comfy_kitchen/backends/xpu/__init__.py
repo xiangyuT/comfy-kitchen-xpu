@@ -76,7 +76,7 @@ __all__ = [
 ]
 
 _AVAILABLE = False
-_NA3D_AVAILABLE = False
+_NA3D_LEGACY = None
 _NA3D_WINDOWED = None
 _ERROR = None
 _NATIVE_CAPABILITIES = frozenset()
@@ -239,6 +239,13 @@ _REQUIRED_NATIVE_INT8_OPS = frozenset(
     }
 )
 
+
+def _probe_na3d(native_kitchen):
+    legacy = getattr(native_kitchen, "na3d", None)
+    windowed = getattr(native_kitchen, "na3d_windowed", None)
+    return (legacy if callable(legacy) else None, windowed if callable(windowed) else None)
+
+
 try:
     import omni_xpu_kernel
     from omni_xpu_kernel import int8 as _int8
@@ -251,8 +258,7 @@ try:
         _extension = omni_xpu_kernel._load_extension()
         _AVAILABLE = True
         _native_kitchen = getattr(_extension, "kitchen", None)
-        _NA3D_WINDOWED = getattr(_native_kitchen, "na3d_windowed", None)
-        _NA3D_AVAILABLE = callable(_NA3D_WINDOWED) or callable(getattr(_native_kitchen, "na3d", None))
+        _NA3D_LEGACY, _NA3D_WINDOWED = _probe_na3d(_native_kitchen)
         _GROUP_NORM_STATS3D_AVAILABLE = (
             _native_kitchen is not None
             and hasattr(_native_kitchen, "group_norm_stats3d")
@@ -907,7 +913,7 @@ def na3d(q, k, v, kernel_size, is_causal=None, scale=None):
         return _NA3D_WINDOWED(q, k, v, kernel_size, is_causal or (False, False, False), scale)
     if len(kernel_size) != 3 or kernel_size[1] != kernel_size[2] or any(is_causal or ()):
         raise ValueError("legacy B70 na3d requires a non-causal, square spatial window")
-    return _native_kitchen.na3d(q, k, v, kernel_size[0], kernel_size[1], scale)
+    return _NA3D_LEGACY(q, k, v, kernel_size[0], kernel_size[1], scale)
 
 
 def _build_constraints() -> dict[str, FunctionConstraints]:
@@ -1358,7 +1364,7 @@ def _build_constraints() -> dict[str, FunctionConstraints]:
                 ),
             }
         )
-    if _NA3D_AVAILABLE:
+    if _NA3D_LEGACY is not None or _NA3D_WINDOWED is not None:
         tensor = ParamConstraint(dtypes=frozenset({torch.bfloat16}), shape_rules=(ExactDims(6),))
         capabilities["na3d"] = FunctionConstraints(
             params={name: tensor for name in ("q", "k", "v")},
