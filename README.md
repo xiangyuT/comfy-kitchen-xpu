@@ -87,15 +87,14 @@ available in the installed companion wheel.
 
 ## XPU support matrix
 
-This matrix follows the [upstream per-function format](https://github.com/Comfy-Org/comfy-kitchen#backend-capabilities-matrix)
-for the fork's `0.2.41` API and matching `omni_xpu_kernel` companion package.
-✓ means the fork has a native XPU route when the matching companion symbol is
-present; an empty cell means it does not. Triton or PyTorch eager fallbacks do
-not count as XPU backend support. A ✓ may still have dtype, shape, layout, or
-numeric limits.
+The table lists public Kitchen functions for this fork's `0.2.41` API, including
+the W3A8/W5A8 and Sol-Attn backports from `0.2.42`.
+A ✓ marks a native XPU route for eligible inputs with a matching
+`omni_xpu_kernel` companion. An empty XPU cell means the function has no
+native XPU route. [Upstream per-function matrix](https://github.com/Comfy-Org/comfy-kitchen#backend-capabilities-matrix)
 
-| Function | xpu |
-| --- | --- |
+| Function | xpu | Coverage |
+| --- | --- | --- |
 | `quantize_per_tensor_fp8` | ✓ |
 | `dequantize_per_tensor_fp8` | ✓ |
 | `stochastic_rounding_fp8` | ✓ |
@@ -108,8 +107,9 @@ numeric limits.
 | `adaln` | ✓ |
 | `rms_adaln` | ✓ |
 | `na3d` | ✓ |
-| `na2d` | |
-| `sol_attn` | ✓ |
+| `na2d` | ✓ | Uses B70 `na3d_windowed` through `na3d` with a singleton time axis. The same BF16, head-dimension and storage requirements apply. |
+| `window_attention` | | Eager window attention on XPU. |
+| `sol_attn` | ✓ | BF16/FP16, head dimension 128. A rectangular-capable companion supports `Tk ≥ Tq` and `0 ≤ q_offset ≤ Tk − Tq`. `block_len` and `coarse_gate` require equal lengths. |
 | `int8_attention` | |
 | `apply_rope` | ✓ |
 | `apply_rope1` | ✓ |
@@ -138,7 +138,7 @@ numeric limits.
 | `group_norm_silu_pad3d` | ✓ |
 | `gated_delta_decode_fused` | ✓ |
 | `deltanet_conv_step` | ✓ |
-| `sol_attn_chunked` | ✓ |
+| `sol_attn_chunked` | ✓ | BF16/FP16 QKV chunks in `[M, 3×H×128]` or `[1, M, 3×H×128]` with a matching companion. Supports split-half and interleaved RoPE (`rope_split_half=False`). |
 | `svdquant_w4a16_linear` | ✓ |
 | `dequantize_gguf` | ✓ |
 | `prequantize_int8_attention` | |
@@ -148,9 +148,9 @@ numeric limits.
 | `flash_attention_decode_step_merge` | ✓ |
 | `gated_delta_decode_deferred` | ✓ |
 | `deltanet_conv_step_deferred` | ✓ |
-| `quantize_w4a8_int8_weight` | |
-| `dequantize_w4a8_int8_weight` | |
-| `w4a8_int8_linear` | ✓ |
+| `quantize_w4a8_int8_weight` | | Eager weight preparation for W3/W4/W5/W6. |
+| `dequantize_w4a8_int8_weight` | | Eager weight dequantization for W3/W4/W5/W6. |
+| `w4a8_int8_linear` | ✓ | Symmetric W3A8/W4A8/W5A8 packed GEMV for 1–8 rows with the corresponding companion capability. W6A8 and larger row counts use weight expansion and native INT8 linear. |
 
 The B70 `na3d` route accepts contiguous, 64-byte-aligned BF16 Q/K/V with
 head dimension 64. A companion exporting `na3d_windowed` supports positive
@@ -158,10 +158,8 @@ per-axis window sizes and independent causal flags for time, height and width.
 Companions exporting only `na3d` retain their three non-causal windows
 (`3×5×5`, `3×7×7`, `11×11×11`).
 
-With a matching Sol companion, `sol_attn` accepts a longer key/value sequence.
-`q_offset` locates the first query within the keys. `sol_attn_chunked` accepts
-BF16 or FP16 projection chunks and uses interleaved rotary pairs when
-`rope_split_half=False`.
+For `sol_attn`, `q_offset` is the index of the first query in the key sequence.
+With an older square-only companion, rectangular calls use the eager backend.
 
 The eight RoPE functions also have in-place forms with the same XPU coverage.
 
@@ -176,7 +174,7 @@ decode APIs' `is_available` functions for their separate native entry points.
 `input_act="situ"` consumes `[hidden | gate]` halves and halves the input width.
 A matching companion provides native SiTU, optional ConvRot and INT8 quantization
 for BF16/FP16 inputs with activated width up to 8192 and ConvRot groups 64/256.
-This path is shared by INT8 and W4A8/W6A8 linear. Wider inputs and companions
+This path is shared by INT8 and grouped W3/W4/W5/W6 linear. Wider inputs and companions
 without gated quantization use device-side Torch activation preparation.
 Linear dispatch still follows the packed-decode requirements below. Backend
 overrides continue to apply.
@@ -184,17 +182,18 @@ overrides continue to apply.
 ### Decode APIs
 
 `QuantizedTensor.linear_input_act` accepts the upstream input activation and
-scaled-residual arguments. With a matching companion, symmetric W4A8 uses a
-packed-weight native GEMV for one to eight activation rows, decoding each group
-onto the INT8 grid inside the dot product. FP32 and FP8 E4M3 group scales and
-the upstream codebook are supported without materializing a full INT8 weight.
-Activation and residual preparation retain their existing contracts. W6A8,
-row counts above eight and empty batches retain the established native INT8 GEMM route.
-For W4A8 decode with one to eight rows, the XPU backend requires contiguous
-`qdata` and `s_rel`, FP32 or FP8 E4M3 group scales, and a matching packed-decode
-companion. A violated layout/dtype contract or missing companion raises an
-explicit error before activation preparation; it does not silently materialize
-a full INT8 weight and switch to the older GEMM API.
+scaled-residual arguments. For 1–8 activation rows, packed GEMV decodes each
+group onto the INT8 grid inside the dot product. W3 uses an eight-entry codebook,
+W4 takes an optional 16-entry codebook, and W5 uses uniform levels with zero
+point 16. The packed path requires contiguous `qdata` and `s_rel` and FP32 or
+FP8 E4M3 group scales.
+
+W3/W5 use expanded weights and native INT8 linear when the companion lacks
+packed support for the requested width. W4 requires
+`int8.w4a8_linear_prequantized` for 1–8 rows and reports a missing kernel
+before preparing activations. W6, batches above eight rows and empty batches
+use the expanded-weight route. Weights with asymmetric correction use eager.
+
 CUDA's resident MMA weight records are unpacked
 to canonical storage when moved to XPU or CPU; XPU does not produce that layout.
 
