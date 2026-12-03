@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from functools import lru_cache
 
 import torch
 
@@ -77,6 +78,8 @@ __all__ = [
 
 _AVAILABLE = False
 _CONVROT_W4A4_DPAS = None
+_CONVROT_W4A4_DEVICE_SUPPORT = None
+_SIGNED_INT4_UNPACK = None
 _NA3D_LEGACY = None
 _NA3D_WINDOWED = None
 _ERROR = None
@@ -90,7 +93,7 @@ _FP8_AVAILABLE = False
 _FP8_QDQ_AVAILABLE = False
 _ROPE_AVAILABLE = False
 _RMS_ROPE_AVAILABLE = False
-_CONVROT_NATIVE_AVAILABLE = False
+_CONVROT_ROTATE_AVAILABLE = False
 _GGUF_AVAILABLE = False
 _SOL_AVAILABLE = False
 _SOL_ERROR = None
@@ -241,15 +244,38 @@ _REQUIRED_NATIVE_INT8_OPS = frozenset(
 )
 
 
+def _optional_op(module, name):
+    op = getattr(module, name, None)
+    return op if callable(op) else None
+
+
+def _probe_signed_int4_unpack(native_svdq, svdq):
+    if callable(getattr(native_svdq, "unpack_svdq_int4", None)):
+        return _optional_op(svdq, "unpack_int4")
+    return None
+
+
+@lru_cache(maxsize=None)
+def _legacy_convrot_w4a4_supported(project, device):
+    # Older companions expose only the guarded projection. Let that binary
+    # decide on one legal input, once per concrete XPU device.
+    with torch.no_grad():
+        x = torch.zeros((1, 64), dtype=torch.bfloat16, device=device)
+        weight = torch.zeros((16, 32), dtype=torch.int8, device=device)
+        scales = torch.ones(16, dtype=torch.float32, device=device)
+        return project(x, weight, scales, None) is not None
+
+
 def supports_convrot_w4a4_dpas(device):
     """Whether this device and companion can dispatch signed INT4 ConvRot."""
-    return (
-        _CONVROT_W4A4_DPAS is not None
-        and _CONVROT_NATIVE_AVAILABLE
-        and _SVDQ_AVAILABLE
-        and torch.device(device).type == "xpu"
-        and getattr(torch.xpu.get_device_properties(device), "device_id", None) == 0xE223
-    )
+    device = torch.device(device)
+    if device.type != "xpu" or not _CONVROT_ROTATE_AVAILABLE or _CONVROT_W4A4_DPAS is None:
+        return False
+    if _CONVROT_W4A4_DEVICE_SUPPORT is not None:
+        return _CONVROT_W4A4_DEVICE_SUPPORT(device)
+    if device.index is None:
+        device = torch.device("xpu", torch.xpu.current_device())
+    return _legacy_convrot_w4a4_supported(_CONVROT_W4A4_DPAS, device)
 
 
 def _probe_na3d(native_kitchen):
@@ -270,8 +296,8 @@ try:
         _extension = omni_xpu_kernel._load_extension()
         _AVAILABLE = True
         _native_kitchen = getattr(_extension, "kitchen", None)
-        dpas = getattr(_native_kitchen, "try_convrot_w4a4_dpas", None)
-        _CONVROT_W4A4_DPAS = dpas if callable(dpas) else None
+        _CONVROT_W4A4_DPAS = _optional_op(_native_kitchen, "try_convrot_w4a4_dpas")
+        _CONVROT_W4A4_DEVICE_SUPPORT = _optional_op(_native_kitchen, "supports_convrot_w4a4_dpas")
         _NA3D_LEGACY, _NA3D_WINDOWED = _probe_na3d(_native_kitchen)
         _GROUP_NORM_STATS3D_AVAILABLE = (
             _native_kitchen is not None
@@ -329,7 +355,7 @@ try:
         _NATIVE_CAPABILITIES = frozenset(
             name
             for name in _REQUIRED_NATIVE_INT8_OPS
-            if _native_int8 is not None and hasattr(_native_int8, name)
+            if callable(getattr(_native_int8, name, None))
         )
         missing = _REQUIRED_NATIVE_INT8_OPS - _NATIVE_CAPABILITIES
         if missing:
@@ -340,6 +366,7 @@ try:
             _INT8_AVAILABLE = True
 
         _native_svdq = getattr(_extension, "svdq", None)
+        _SIGNED_INT4_UNPACK = _probe_signed_int4_unpack(_native_svdq, getattr(omni_xpu_kernel, "svdq", None))
         _SVDQ_AVAILABLE = _native_svdq is not None and all(
             hasattr(_native_svdq, name)
             for name in (
@@ -387,14 +414,7 @@ try:
             hasattr(_native_rotary, name)
             for name in ("rms_kitchen_rope", "rms_kitchen_rope1")
         )
-        _CONVROT_NATIVE_AVAILABLE = _native_int8 is not None and all(
-            hasattr(_native_int8, name)
-            for name in (
-                "dequantize_int8_convrot_weight",
-                "quantize_int8_convrot_weight",
-                "rotate_convrot",
-            )
-        )
+        _CONVROT_ROTATE_AVAILABLE = callable(getattr(_native_int8, "rotate_convrot", None))
         _native_gguf = getattr(_extension, "gguf", None)
         _GGUF_AVAILABLE = _native_gguf is not None and all(
             hasattr(_native_gguf, name)
@@ -846,14 +866,13 @@ if _AVAILABLE:
             rms_rope_split_half1_,
         )
 
-    if _CONVROT_NATIVE_AVAILABLE and _SVDQ_AVAILABLE:
-        from .convrot_w4a4 import (
-            convrot_w4a4_linear,
-            dequantize_convrot_w4a4_weight,
-            prepare_int4_weight_for_int8_linear,
-            quantize_and_rotate_rowwise,
-            quantize_convrot_w4a4_weight,
-        )
+    from .convrot_w4a4 import (
+        convrot_w4a4_linear,
+        dequantize_convrot_w4a4_weight,
+        prepare_int4_weight_for_int8_linear,
+        quantize_and_rotate_rowwise,
+        quantize_convrot_w4a4_weight,
+    )
 
     if _GGUF_AVAILABLE:
         from .gguf import dequantize_gguf
@@ -1321,7 +1340,7 @@ def _build_constraints() -> dict[str, FunctionConstraints]:
             "rms_rope_split_half1_": "rms_rope_split_half1",
         }.items():
             capabilities[inplace_name] = capabilities[functional_name]
-    if _CONVROT_NATIVE_AVAILABLE and _SVDQ_AVAILABLE:
+    if _CONVROT_ROTATE_AVAILABLE:
         capabilities.update(
             {
                 "quantize_convrot_w4a4_weight": FunctionConstraints(
@@ -1359,24 +1378,21 @@ def _build_constraints() -> dict[str, FunctionConstraints]:
                     },
                     default_devices=xpu,
                 ),
-                "prepare_int4_weight_for_int8_linear": FunctionConstraints(
-                    params={
-                        "weight": ParamConstraint(
-                            dtypes=frozenset({torch.int8}), shape_rules=(ExactDims(2),)
-                        )
-                    },
-                    default_devices=xpu,
-                ),
-                "quantize_and_rotate_rowwise": FunctionConstraints(
-                    params={
-                        "x": ParamConstraint(dtypes=floats),
-                        "H": ParamConstraint(dtypes=floats),
-                        "group_size": ParamConstraint(dtypes=frozenset({int})),
-                        "stochastic_rounding": ParamConstraint(dtypes=frozenset({int})),
-                    },
-                    default_devices=xpu,
-                ),
             }
+        )
+    if _SIGNED_INT4_UNPACK is not None:
+        capabilities["prepare_int4_weight_for_int8_linear"] = FunctionConstraints(
+            params={"weight": int8_2d}, default_devices=xpu,
+        )
+    if "quantize_int8_rowwise" in _NATIVE_CAPABILITIES:
+        capabilities["quantize_and_rotate_rowwise"] = FunctionConstraints(
+            params={
+                "x": ParamConstraint(dtypes=floats),
+                "H": ParamConstraint(dtypes=floats),
+                "group_size": ParamConstraint(dtypes=frozenset({int})),
+                "stochastic_rounding": ParamConstraint(dtypes=frozenset({int})),
+            },
+            default_devices=xpu,
         )
     if _NA3D_LEGACY is not None or _NA3D_WINDOWED is not None:
         tensor = ParamConstraint(dtypes=frozenset({torch.bfloat16}), shape_rules=(ExactDims(6),))

@@ -176,14 +176,17 @@ without gated quantization use device-side Torch activation preparation.
 Linear dispatch still follows the packed-decode requirements below. Backend
 overrides continue to apply.
 
-### ConvRot W4A4 on Arc Pro B70
+### ConvRot W4A4 on Intel XPU
 
-Any model that calls `convrot_w4a4_linear` on the XPU backend can use signed
-INT4 DPAS. The companion accepts FP16/BF16 inputs with `linear_dtype="int4"`,
+Any model that calls `convrot_w4a4_linear` can use signed INT4 DPAS when
+the installed companion supports the selected XPU. The BMG companion targets
+Battlemage G21 and G31. It accepts FP16/BF16 inputs with `linear_dtype="int4"`,
 input width divisible by 64, and contiguous, 64-byte-aligned packed INT4
 weights with output width divisible by 16 and one FP32 scale per output.
 If the companion lacks the DPAS entry point or declines a supported projection,
 Kitchen unpacks the signed INT4 values and uses its existing INT8 GEMM.
+It uses the companion's signed unpack kernel when available and otherwise
+decodes the nibbles with Torch on the same device.
 `linear_dtype="int8"` continues to use INT8 activations.
 
 Each call rotates, quantizes and packs its own activation. Separate projections
@@ -347,7 +350,7 @@ The Docker build produces the same pure-Python Kitchen layer but recompiles
 `omni_xpu_kernel` for the selected target. Image labels record the Kitchen
 revision/version and XPU target.
 
-For ConvRot W4A4 on B70, build with `XPU_TARGET=bmg` from an Omni revision
+For ConvRot W4A4 DPAS on Battlemage, build with `XPU_TARGET=bmg` from an Omni revision
 that includes the signed INT4 companion and the ComfyUI quantized-format
 adapter. Set `COMFY_KITCHEN_COMMIT` to a Kitchen revision with W4A4 dispatch
 if the image recipe pins an older one.
