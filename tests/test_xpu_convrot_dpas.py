@@ -103,10 +103,7 @@ def test_scale_order_at_bf16_midpoint(backend):
 @pytest.mark.parametrize("depth", [3072, 8192])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("offset", [0, 1])
-def test_prepared_input_matches_reference_at_vector_and_tile_boundaries(backend, depth, dtype, offset):
-    native = backend._CONVROT_W4A4_PREPARE
-    if native is None:
-        pytest.skip("companion lacks prepared W4A4 inputs")
+def test_projection_matches_reference_at_vector_and_tile_boundaries(backend, depth, dtype, offset):
     # Nine M tiles exercise the short final scheduling group. Offset 1 is
     # contiguous but not aligned for a 16-byte vector load.
     rows, cols = 257, 48
@@ -115,28 +112,14 @@ def test_prepared_input_matches_reference_at_vector_and_tile_boundaries(backend,
     x[1:4, 0] = torch.tensor([float("nan"), float("inf"), -float("inf")], device=x.device, dtype=dtype)
     packed, scales = backend.eager_convrot.quantize_signed_int4_rowwise(x)
     a = backend.svdq.unpack_int4(packed.view(torch.uint8), signed=True)
-    prepared = native(x)
-    assert prepared is not None
-    for _ in range(2):
-        w = torch.randint(-128, 128, (cols, depth // 2), device=x.device, dtype=torch.int8)
-        ws = torch.rand(cols, device=x.device)
-        bias = torch.randn(cols, device=x.device, dtype=dtype)
-        qw = backend.svdq.unpack_int4(w.view(torch.uint8), signed=True)
-        accum = backend.int8.mm_int8(a, qw.t().contiguous())
-        expected = ((accum.float() * scales[:, None]) * ws).to(dtype) + bias
-        actual = prepared.try_project(w, ws, bias)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
-        assert prepared.try_project(w[:17], ws[:17], None) is None
-        assert prepared.try_project(w, ws[:-1], None) is None
-
-
-def test_prepared_input_declines_another_stream(backend):
-    if backend._CONVROT_W4A4_PREPARE is None:
-        pytest.skip("companion lacks prepared W4A4 inputs")
-    x = torch.randn(4, 256, dtype=torch.bfloat16, device="xpu")
-    weight = torch.zeros(16, 128, dtype=torch.int8, device=x.device)
-    scales = torch.ones(16, device=x.device)
-    prepared = backend._CONVROT_W4A4_PREPARE(x)
-    with torch.xpu.stream(torch.xpu.Stream()):
-        assert prepared.try_project(weight, scales) is None
-    assert prepared.try_project(weight, scales) is not None
+    w = torch.randint(-128, 128, (cols, depth // 2), device=x.device, dtype=torch.int8)
+    ws = torch.rand(cols, device=x.device)
+    bias = torch.randn(cols, device=x.device, dtype=dtype)
+    qw = backend.svdq.unpack_int4(w.view(torch.uint8), signed=True)
+    accum = backend.int8.mm_int8(a, qw.t().contiguous())
+    expected = ((accum.float() * scales[:, None]) * ws).to(dtype) + bias
+    native = backend._CONVROT_W4A4_DPAS
+    actual = native(x, w, ws, bias)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    assert native(x, w[:17], ws[:17], None) is None
+    assert native(x, w, ws[:-1], None) is None

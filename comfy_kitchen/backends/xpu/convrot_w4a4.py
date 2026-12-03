@@ -7,7 +7,7 @@ from omni_xpu_kernel import int8, svdq
 
 from comfy_kitchen.backends.eager import convrot_w4a4 as eager_convrot
 
-from . import _CONVROT_W4A4_DPAS, _CONVROT_W4A4_PREPARE, supports_convrot_w4a4_dpas
+from . import _CONVROT_W4A4_DPAS
 
 _QUANT_GROUP_SIZE = 64
 
@@ -59,18 +59,6 @@ def dequantize_convrot_w4a4_weight(
     unpacked = svdq.unpack_int4(qdata.view(torch.uint8), signed=True).float()
     rotated = unpacked * scales.float().reshape(-1, 1)
     return int8._get_native().rotate_convrot(rotated, convrot_groupsize).to(output_dtype)
-
-
-def prepare_convrot_w4a4_input(x: torch.Tensor, convrot_groupsize: int):
-    """Prepare one input for several INT4 projections within the same inference call and stream."""
-    if (_CONVROT_W4A4_PREPARE is None or not supports_convrot_w4a4_dpas(x.device)
-            or torch.is_grad_enabled() or x.dtype not in (torch.float16, torch.bfloat16)
-            or x.ndim < 1 or not x.shape[-1] or convrot_groupsize <= 0
-            or x.shape[-1] % convrot_groupsize or x.shape[-1] % 64):
-        return None
-    x2d = x.reshape(-1, x.shape[-1]).contiguous()
-    rotated = int8._get_native().rotate_convrot(x2d, convrot_groupsize)
-    return _CONVROT_W4A4_PREPARE(rotated)
 
 
 def convrot_w4a4_linear(

@@ -77,7 +77,6 @@ __all__ = [
 
 _AVAILABLE = False
 _CONVROT_W4A4_DPAS = None
-_CONVROT_W4A4_PREPARE = None
 _NA3D_LEGACY = None
 _NA3D_WINDOWED = None
 _ERROR = None
@@ -273,8 +272,6 @@ try:
         _native_kitchen = getattr(_extension, "kitchen", None)
         dpas = getattr(_native_kitchen, "try_convrot_w4a4_dpas", None)
         _CONVROT_W4A4_DPAS = dpas if callable(dpas) else None
-        prepare = getattr(_native_kitchen, "try_prepare_convrot_w4a4", None)
-        _CONVROT_W4A4_PREPARE = prepare if callable(prepare) else None
         _NA3D_LEGACY, _NA3D_WINDOWED = _probe_na3d(_native_kitchen)
         _GROUP_NORM_STATS3D_AVAILABLE = (
             _native_kitchen is not None
