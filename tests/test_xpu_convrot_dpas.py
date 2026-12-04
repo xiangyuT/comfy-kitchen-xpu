@@ -21,14 +21,16 @@ def backend():
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("shape,n,use_bias", [((256,), 16, False), ((2, 17, 512), 48, True)])
-def test_public_linear_matches_int8_reference(backend, monkeypatch, dtype, shape, n, use_bias):
+@pytest.mark.parametrize("mixed_params", [False, True])
+def test_public_linear_matches_int8_reference(backend, monkeypatch, dtype, shape, n, use_bias, mixed_params):
     import comfy_kitchen as ck
 
     x = torch.randn(shape, device="xpu", dtype=dtype)
     x.reshape(-1, shape[-1])[0] = 0
     w = torch.randint(-128, 128, (n, shape[-1] // 2), device="xpu", dtype=torch.int8)
-    scale = torch.rand(n, device="xpu")
-    bias = torch.randn(n, device="xpu", dtype=dtype) if use_bias else None
+    scale = torch.rand(n, device="xpu", dtype=torch.bfloat16 if mixed_params else torch.float32)
+    bias_dtype = torch.float32 if mixed_params else dtype
+    bias = torch.randn(n, device="xpu", dtype=bias_dtype) if use_bias else None
     native = backend._CONVROT_W4A4_DPAS
     calls = []
 
@@ -166,20 +168,11 @@ def test_optional_unpack_requires_native_and_python_entry_points():
     assert xpu._probe_signed_int4_unpack(native, wrapper) is None
 
 
-@pytest.mark.parametrize("accepted", [False, True])
-def test_legacy_device_probe_uses_projection_once(backend, monkeypatch, accepted):
-    calls = []
-
-    def legacy(x, w, scales, bias):
-        calls.append(x.device)
-        return backend._CONVROT_W4A4_DPAS(x, w, scales, bias) if accepted else None
-
-    monkeypatch.setattr(xpu, "_CONVROT_W4A4_DPAS", legacy)
+def test_missing_device_query_does_not_probe_projection(monkeypatch):
+    monkeypatch.setattr(xpu, "_CONVROT_ROTATE_AVAILABLE", True)
+    monkeypatch.setattr(xpu, "_CONVROT_W4A4_DPAS", lambda *args: pytest.fail("unexpected projection"))
     monkeypatch.setattr(xpu, "_CONVROT_W4A4_DEVICE_SUPPORT", None)
-    device = torch.device("xpu", torch.xpu.current_device())
-    assert xpu.supports_convrot_w4a4_dpas("xpu") is accepted
-    assert xpu.supports_convrot_w4a4_dpas(device) is accepted
-    assert calls == [device]
+    assert not xpu.supports_convrot_w4a4_dpas("xpu")
 
 
 @pytest.mark.parametrize("n,linear_dtype", [(16, "int4"), (17, "int4"), (17, "int8")])
@@ -200,6 +193,7 @@ def test_unpack_fallback_without_svdq(backend, monkeypatch, n, linear_dtype):
 def test_unpack_preserves_empty_and_strided_layouts(backend):
     empty = torch.empty(0, 128, dtype=torch.int8, device="xpu")
     assert backend.prepare_int4_weight_for_int8_linear(empty).shape == (0, 256)
+    assert backend.prepare_int4_weight_for_int8_linear(empty.t()).shape == (128, 0)
     w = torch.arange(256, device="xpu").to(torch.int8).view(8, 32).t()
     assert torch.equal(backend.prepare_int4_weight_for_int8_linear(w),
                        backend.prepare_int4_weight_for_int8_linear(w.contiguous()))

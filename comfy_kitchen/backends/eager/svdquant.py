@@ -95,7 +95,7 @@ def _unpack_int4_row_major(packed: torch.Tensor) -> torch.Tensor:
     lo = torch.where(lo >= 8, lo - 16, lo)
     hi = torch.where(hi >= 8, hi - 16, hi)
     stacked = torch.stack([lo, hi], dim=-1)
-    return stacked.flatten(-2).to(torch.int8)
+    return stacked.reshape(*packed.shape[:-1], -1).to(torch.int8)
 
 
 def _unpack_uint4_row_major(packed: torch.Tensor) -> torch.Tensor:

@@ -182,15 +182,13 @@ Any model that calls `convrot_w4a4_linear` can use signed INT4 DPAS when
 the installed companion supports the selected XPU. The BMG companion targets
 Battlemage G21 and G31. It accepts FP16/BF16 inputs with `linear_dtype="int4"`,
 input width divisible by 64, and contiguous, 64-byte-aligned packed INT4
-weights with output width divisible by 16 and one FP32 scale per output.
+weights with output width divisible by 16 and one scale per output. Kitchen
+converts scales to FP32 and optional bias to the activation dtype before dispatch.
 If the companion lacks the DPAS entry point or declines a supported projection,
 Kitchen unpacks the signed INT4 values and uses its existing INT8 GEMM.
 It uses the companion's signed unpack kernel when available and otherwise
 decodes the nibbles with Torch on the same device.
 `linear_dtype="int8"` continues to use INT8 activations.
-
-Each call rotates, quantizes and packs its own activation. Separate projections
-can use the same input tensor and observe any in-place changes between calls.
 
 ### Decode APIs
 

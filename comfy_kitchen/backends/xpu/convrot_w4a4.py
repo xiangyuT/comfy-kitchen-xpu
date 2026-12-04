@@ -19,7 +19,9 @@ def _validate_group(quant_group_size: int) -> None:
 
 def prepare_int4_weight_for_int8_linear(weight: torch.Tensor) -> torch.Tensor:
     """Decode packed signed nibbles to INT8 on the input device."""
-    if _SIGNED_INT4_UNPACK is None or not weight.is_contiguous() or weight.numel() == 0:
+    if weight.ndim == 2 and weight.numel() == 0:
+        return weight.new_empty((weight.shape[0], 2 * weight.shape[1]), dtype=torch.int8)
+    if _SIGNED_INT4_UNPACK is None or not weight.is_contiguous():
         return eager_convrot.prepare_int4_weight_for_int8_linear(weight)
     return _SIGNED_INT4_UNPACK(weight.view(torch.uint8), signed=True)
 
@@ -92,7 +94,9 @@ def convrot_w4a4_linear(
             torch.is_grad_enabled()
             and (x.requires_grad or wscales.requires_grad or (bias is not None and bias.requires_grad))
         ):
-            output = _CONVROT_W4A4_DPAS(rotated, qweight, wscales, bias)
+            output = _CONVROT_W4A4_DPAS(
+                rotated, qweight, wscales.float(), None if bias is None else bias.to(x.dtype)
+            )
             if output is not None:
                 return output.reshape(*original_shape[:-1], qweight.shape[0])
         packed_act, xscale = eager_convrot.quantize_signed_int4_rowwise(rotated)

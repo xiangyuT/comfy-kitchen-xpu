@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-from functools import lru_cache
 
 import torch
 
@@ -255,27 +254,16 @@ def _probe_signed_int4_unpack(native_svdq, svdq):
     return None
 
 
-@lru_cache(maxsize=None)
-def _legacy_convrot_w4a4_supported(project, device):
-    # Older companions expose only the guarded projection. Let that binary
-    # decide on one legal input, once per concrete XPU device.
-    with torch.no_grad():
-        x = torch.zeros((1, 64), dtype=torch.bfloat16, device=device)
-        weight = torch.zeros((16, 32), dtype=torch.int8, device=device)
-        scales = torch.ones(16, dtype=torch.float32, device=device)
-        return project(x, weight, scales, None) is not None
-
-
 def supports_convrot_w4a4_dpas(device):
     """Whether this device and companion can dispatch signed INT4 ConvRot."""
     device = torch.device(device)
-    if device.type != "xpu" or not _CONVROT_ROTATE_AVAILABLE or _CONVROT_W4A4_DPAS is None:
-        return False
-    if _CONVROT_W4A4_DEVICE_SUPPORT is not None:
-        return _CONVROT_W4A4_DEVICE_SUPPORT(device)
-    if device.index is None:
-        device = torch.device("xpu", torch.xpu.current_device())
-    return _legacy_convrot_w4a4_supported(_CONVROT_W4A4_DPAS, device)
+    return (
+        device.type == "xpu"
+        and _CONVROT_ROTATE_AVAILABLE
+        and _CONVROT_W4A4_DPAS is not None
+        and _CONVROT_W4A4_DEVICE_SUPPORT is not None
+        and _CONVROT_W4A4_DEVICE_SUPPORT(device)
+    )
 
 
 def _probe_na3d(native_kitchen):
@@ -296,8 +284,9 @@ try:
         _extension = omni_xpu_kernel._load_extension()
         _AVAILABLE = True
         _native_kitchen = getattr(_extension, "kitchen", None)
-        _CONVROT_W4A4_DPAS = _optional_op(_native_kitchen, "try_convrot_w4a4_dpas")
         _CONVROT_W4A4_DEVICE_SUPPORT = _optional_op(_native_kitchen, "supports_convrot_w4a4_dpas")
+        if _CONVROT_W4A4_DEVICE_SUPPORT is not None:
+            _CONVROT_W4A4_DPAS = _optional_op(_native_kitchen, "try_convrot_w4a4_dpas")
         _NA3D_LEGACY, _NA3D_WINDOWED = _probe_na3d(_native_kitchen)
         _GROUP_NORM_STATS3D_AVAILABLE = (
             _native_kitchen is not None
