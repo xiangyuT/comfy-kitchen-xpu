@@ -1,11 +1,13 @@
-"""ConvRot W4A4 implementation using omni native rotation and INT8 GEMM."""
+"""ConvRot W4A4 implementation using omni native rotation and packed INT4 or INT8 GEMM."""
 
 from __future__ import annotations
 
 import torch
-from omni_xpu_kernel import int8, svdq
+from omni_xpu_kernel import int8
 
 from comfy_kitchen.backends.eager import convrot_w4a4 as eager_convrot
+
+from . import _CONVROT_W4A4_DPAS, _SIGNED_INT4_UNPACK
 
 _QUANT_GROUP_SIZE = 64
 
@@ -16,8 +18,12 @@ def _validate_group(quant_group_size: int) -> None:
 
 
 def prepare_int4_weight_for_int8_linear(weight: torch.Tensor) -> torch.Tensor:
-    """Unpack persistent signed W4 storage only when an INT8 GEMM path needs it."""
-    return svdq.unpack_int4(weight.view(torch.uint8), signed=True)
+    """Decode packed signed nibbles to INT8 on the input device."""
+    if weight.ndim == 2 and weight.numel() == 0:
+        return weight.new_empty((weight.shape[0], 2 * weight.shape[1]), dtype=torch.int8)
+    if _SIGNED_INT4_UNPACK is None or not weight.is_contiguous():
+        return eager_convrot.prepare_int4_weight_for_int8_linear(weight)
+    return _SIGNED_INT4_UNPACK(weight.view(torch.uint8), signed=True)
 
 
 def quantize_and_rotate_rowwise(
@@ -54,7 +60,7 @@ def dequantize_convrot_w4a4_weight(
     output_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     _validate_group(quant_group_size)
-    unpacked = svdq.unpack_int4(qdata.view(torch.uint8), signed=True).float()
+    unpacked = prepare_int4_weight_for_int8_linear(qdata).float()
     rotated = unpacked * scales.float().reshape(-1, 1)
     return int8._get_native().rotate_convrot(rotated, convrot_groupsize).to(output_dtype)
 
@@ -84,12 +90,21 @@ def convrot_w4a4_linear(
     x2d = x.reshape(-1, x.shape[-1]).contiguous()
     rotated = int8._get_native().rotate_convrot(x2d, convrot_groupsize)
     if linear_dtype == "int4":
+        if _CONVROT_W4A4_DPAS is not None and not (
+            torch.is_grad_enabled()
+            and (x.requires_grad or wscales.requires_grad or (bias is not None and bias.requires_grad))
+        ):
+            output = _CONVROT_W4A4_DPAS(
+                rotated, qweight, wscales.float(), None if bias is None else bias.to(x.dtype)
+            )
+            if output is not None:
+                return output.reshape(*original_shape[:-1], qweight.shape[0])
         packed_act, xscale = eager_convrot.quantize_signed_int4_rowwise(rotated)
-        qact = svdq.unpack_int4(packed_act.view(torch.uint8), signed=True)
+        qact = prepare_int4_weight_for_int8_linear(packed_act)
     else:
         qact, xscale = int8.quantize_int8_rowwise(rotated)
         xscale = xscale.reshape(-1)
-    qweight_int8 = svdq.unpack_int4(qweight.view(torch.uint8), signed=True)
+    qweight_int8 = prepare_int4_weight_for_int8_linear(qweight)
     accum = int8.mm_int8(qact, qweight_int8.t().contiguous())
     output = accum.float() * xscale.float().reshape(-1, 1)
     output = output * wscales.float().reshape(1, -1)
