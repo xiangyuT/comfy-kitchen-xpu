@@ -2,6 +2,7 @@
 import pytest
 import torch
 import comfy_kitchen as ck
+from comfy_kitchen.registry import registry
 
 pytestmark=pytest.mark.skipif(not ck.sol_attn_is_available(torch.device("xpu")),
                             reason="complete native XPU Sol sidecar unavailable")
@@ -95,3 +96,94 @@ def test_public_chunked_factory_replay_and_input_ownership(bootstrap):
 @pytest.mark.parametrize("device",[None,0,torch.device("xpu"),"xpu:0"])
 def test_available_device_forms(device):
     assert ck.sol_attn_is_available(device)
+
+
+def rectangular_topk_reference(q, k, v, offset, key_bias, ratio):
+    # The native router ranks INT8 centroids. Reconstruct the ranks independently:
+    # near the cutoff a float centroid can select a different entire key block.
+    def means(tensor):
+        return torch.stack([chunk.float().mean(1) for chunk in tensor.split(64, dim=1)], dim=2)
+
+    def quantize(centroid, scale_floor):
+        scale = (centroid.abs().amax(-1, keepdim=True) / 127).clamp_min(scale_floor)
+        return (centroid / scale).round().clamp(-127, 127), scale
+
+    qm = means(q)
+    km = means(k)
+    cq, qs = quantize(qm, 1e-8)
+    ck_codes, ks = quantize(km - km.mean(dim=2, keepdim=True), 1e-12)
+    scores = (cq @ ck_codes.transpose(-1, -2)) * qs * ks.transpose(-1, -2)
+    nq, nk = scores.shape[-2:]
+    ranked = scores.clone()
+    ranked[..., 0] = -torch.inf  # the test requests one key sink
+    count = min(nk - 2, max(1, round(ratio * (nk - 1))))
+    cutoff = ranked.topk(count, dim=-1).values[..., -1:]
+    exact = scores >= cutoff - cutoff.abs() * 1e-5
+    keys = torch.arange(nk, device=q.device)
+    gap = keys - torch.arange(nq, device=q.device)[:, None] - offset // 64
+    exact |= (keys == 0) | ((gap >= -1) & (gap <= 1 + bool(offset % 64)))
+    keep = exact.repeat_interleave(64, dim=2).repeat_interleave(64, dim=3)[:, :, :q.size(1), :k.size(1)]
+    mask = key_bias[:, None, None, :].expand_as(keep).masked_fill(~keep, -torch.inf)
+    return torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float(), attn_mask=mask
+    ).transpose(1, 2)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("offset,control", [
+    (0, dict(tau=-1000)),
+    (37, dict(tau=1.4)),
+    (127, dict(topk_ratio=.25, tail=False)),
+    (128, dict(tau=1.4, token_aug=64)),
+])
+def test_rectangular_sparse_attention(dtype, offset, control):
+    gen = torch.Generator(device="xpu").manual_seed(35)
+    def tensor(t):
+        return torch.randn((2,t,2,128), device="xpu", dtype=dtype, generator=gen)
+    q,k,v = tensor(197),tensor(713),tensor(713)
+    bias = torch.zeros(2,713, device="xpu")
+    bias[:, :19] = -torch.inf
+    args = dict(q=q,k=k,v=v,q_offset=offset,sink_blocks=[0,1],key_bias=bias,**control)
+    assert registry.get_capable_backend("sol_attn", args) == "xpu"
+    assert ck.sol_attn_is_available(q.device)
+    got = ck.sol_attn(**args)
+    assert got.shape == q.shape and got.dtype == dtype and got.is_contiguous()
+    if control.get("token_aug"):
+        # A block-aligned suffix of a square call has the same grouped queries.
+        prefix = tensor(offset)
+        fullq = torch.cat([prefix, q, tensor(k.size(1)-offset-q.size(1))], dim=1)
+        # Exclude the last partial block, whose means change when given extra Q rows.
+        ref = ck.sol_attn(**dict(args,q=fullq,q_offset=0))[:,offset:offset+128]
+        got = got[:,:128]
+    elif control.get("topk_ratio"):
+        ref = rectangular_topk_reference(q,k,v,offset,bias,control["topk_ratio"])
+    else:
+        with ck.use_backend("eager"):
+            ref = ck.sol_attn(**args)
+    cosine = torch.nn.functional.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0)
+    assert cosine.item() > (.999 if control.get("token_aug") or control.get("topk_ratio") else .994)
+
+
+@pytest.mark.parametrize("bad", ["negative_offset", "offset_past_keys", "coarse_gate", "block_lengths"])
+def test_rectangular_controls_rejected(bad):
+    from comfy_kitchen.exceptions import NoCapableBackendError
+    q = torch.zeros(1, 17, 1, 128, dtype=torch.bfloat16, device="xpu")
+    k = torch.zeros(1, 80, 1, 128, dtype=q.dtype, device=q.device)
+    kwargs = {
+        "negative_offset": {"q_offset": -1}, "offset_past_keys": {"q_offset": 64},
+        "coarse_gate": {"coarse_gate": q}, "block_lengths": {"block_len": torch.tensor([17], device=q.device)},
+    }[bad]
+    with pytest.raises(NoCapableBackendError):
+        ck.sol_attn(q, k, k, **kwargs)
+
+
+@pytest.mark.parametrize("t,tk,offset", [(1,65,64),(63,64,1),(64,65,1)])
+def test_short_rectangular_query(t,tk,offset):
+    gen = torch.Generator(device="xpu").manual_seed(t)
+    q = torch.randn((1,t,1,128),device="xpu",dtype=torch.bfloat16,generator=gen)
+    k,v = torch.randn((2,1,tk,1,128),device="xpu",dtype=q.dtype,generator=gen).unbind()
+    out = ck.sol_attn(q,k,v,q_offset=offset,sink_q=[0,1],token_aug=64)
+    dense = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1,2).float(),k.transpose(1,2).float(),v.transpose(1,2).float()
+    ).transpose(1,2)
+    assert torch.nn.functional.cosine_similarity(dense.flatten(),out.float().flatten(),dim=0) > .999

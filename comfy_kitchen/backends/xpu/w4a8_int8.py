@@ -1,4 +1,4 @@
-"""Decode Kitchen's grouped 4/6-bit storage for the native XPU INT8 linear."""
+"""Decode Kitchen's grouped low-bit storage for the native XPU INT8 linear."""
 
 from __future__ import annotations
 
@@ -23,6 +23,13 @@ def native_call_rule(kwargs):
     return ValidationResult.ok()
 
 
+def supports_packed_bits(bits):
+    from . import _int8
+
+    probe = getattr(_int8, "supports_w4a8_packed_bits", None)
+    return callable(probe) and probe(bits)
+
+
 def w4a8_int8_linear(
     x, qdata, s_rel, s_channel, codebook=None, correction=None, bias=None,
     group_size=16, convrot_groupsize=256, out_dtype=torch.bfloat16,
@@ -37,7 +44,7 @@ def w4a8_int8_linear(
     # Activations preserve the leading dimensions, including SiTU/SwiGLU's
     # last-dimension split. Validate decode before any activation preparation.
     rows = math.prod(x.shape[:-1])
-    packed_decode = bits == 4 and 0 < rows <= 8
+    packed_decode = 0 < rows <= 8 and (bits == 4 or supports_packed_bits(bits))
     if packed_decode:
         if not qdata.is_contiguous():
             raise ValueError("XPU packed W4A8 decode requires contiguous qdata")

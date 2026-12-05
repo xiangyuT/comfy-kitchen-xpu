@@ -87,12 +87,11 @@ available in the installed companion wheel.
 
 ## XPU support matrix
 
-This matrix follows the [upstream per-function format](https://github.com/Comfy-Org/comfy-kitchen#backend-capabilities-matrix)
-for the fork's `0.2.41` API and matching `omni_xpu_kernel` companion package.
-✓ means the fork has a native XPU route when the matching companion symbol is
-present; an empty cell means it does not. Triton or PyTorch eager fallbacks do
-not count as XPU backend support. A ✓ may still have dtype, shape, layout, or
-numeric limits.
+The table lists public Kitchen functions for this fork's `0.2.41` API, including
+the W3A8/W5A8 and Sol-Attn backports from `0.2.42`.
+A ✓ marks a native XPU route for eligible inputs with a matching
+`omni_xpu_kernel` companion. An empty XPU cell means the function has no
+native XPU route. [Upstream per-function matrix](https://github.com/Comfy-Org/comfy-kitchen#backend-capabilities-matrix)
 
 | Function | xpu |
 | --- | --- |
@@ -108,7 +107,8 @@ numeric limits.
 | `adaln` | ✓ |
 | `rms_adaln` | ✓ |
 | `na3d` | ✓ |
-| `na2d` | |
+| `na2d` | ✓ |
+| `window_attention` | |
 | `sol_attn` | ✓ |
 | `int8_attention` | |
 | `apply_rope` | ✓ |
@@ -156,13 +156,26 @@ The B70 `na3d` route accepts contiguous, 64-byte-aligned BF16 Q/K/V with
 head dimension 64. A companion exporting `na3d_windowed` supports positive
 per-axis window sizes and independent causal flags for time, height and width.
 Companions exporting only `na3d` retain their three non-causal windows
-(`3×5×5`, `3×7×7`, `11×11×11`).
+(`3×5×5`, `3×7×7`, `11×11×11`). On B70, `na2d` uses `na3d_windowed`
+through `na3d` with a singleton time axis and the same input requirements.
+`window_attention` uses the eager backend on XPU.
+
+The native `sol_attn` route accepts BF16/FP16 inputs with head dimension 128.
+With a rectangular-capable companion, the key length `Tk` can exceed the query
+length `Tq`. The first query starts at `0 ≤ q_offset ≤ Tk − Tq` in the key
+sequence. `block_len` and `coarse_gate` require equal lengths. Rectangular calls
+use eager with an older square-only companion.
+
+With a matching companion, `sol_attn_chunked` accepts BF16/FP16 QKV chunks
+of shape `[M, 3×H×128]` or `[1, M, 3×H×128]`. It uses split-half RoPE by
+default and interleaved pairs when `rope_split_half=False`.
 
 The eight RoPE functions also have in-place forms with the same XPU coverage.
 
 The `zero_pad`/`out`/strided-view forms for Conv3D and GroupNorm remain
-available. W4A8 and W6A8 use the upstream packed layout and quantization
-contract. Native capabilities depend on the installed companion wheel.
+available. W3A8, W4A8, W5A8 and W6A8 use the eager implementation for weight
+quantization and dequantization. The native linear routes are described under
+[Decode APIs](#decode-apis).
 Use `ck.list_backends()["xpu"]["capabilities"]` for registry operators and the
 decode APIs' `is_available` functions for their separate native entry points.
 
@@ -171,7 +184,7 @@ decode APIs' `is_available` functions for their separate native entry points.
 `input_act="situ"` consumes `[hidden | gate]` halves and halves the input width.
 A matching companion provides native SiTU, optional ConvRot and INT8 quantization
 for BF16/FP16 inputs with activated width up to 8192 and ConvRot groups 64/256.
-This path is shared by INT8 and W4A8/W6A8 linear. Wider inputs and companions
+This path is shared by INT8 and grouped W3/W4/W5/W6 linear. Wider inputs and companions
 without gated quantization use device-side Torch activation preparation.
 Linear dispatch still follows the packed-decode requirements below. Backend
 overrides continue to apply.
@@ -193,17 +206,18 @@ decodes the nibbles with Torch on the same device.
 ### Decode APIs
 
 `QuantizedTensor.linear_input_act` accepts the upstream input activation and
-scaled-residual arguments. With a matching companion, symmetric W4A8 uses a
-packed-weight native GEMV for one to eight activation rows, decoding each group
-onto the INT8 grid inside the dot product. FP32 and FP8 E4M3 group scales and
-the upstream codebook are supported without materializing a full INT8 weight.
-Activation and residual preparation retain their existing contracts. W6A8,
-row counts above eight and empty batches retain the established native INT8 GEMM route.
-For W4A8 decode with one to eight rows, the XPU backend requires contiguous
-`qdata` and `s_rel`, FP32 or FP8 E4M3 group scales, and a matching packed-decode
-companion. A violated layout/dtype contract or missing companion raises an
-explicit error before activation preparation; it does not silently materialize
-a full INT8 weight and switch to the older GEMM API.
+scaled-residual arguments. For 1–8 activation rows, packed GEMV decodes each
+group onto the INT8 grid inside the dot product. W3 uses an eight-entry codebook,
+W4 takes an optional 16-entry codebook, and W5 uses uniform levels with zero
+point 16. The packed path requires contiguous `qdata` and `s_rel` and FP32 or
+FP8 E4M3 group scales.
+
+W3/W5 use expanded weights and native INT8 linear when the companion lacks
+packed support for the requested width. W4 requires
+`int8.w4a8_linear_prequantized` for 1–8 rows and reports a missing kernel
+before preparing activations. W6, batches above eight rows and empty batches
+use the expanded-weight route. Weights with asymmetric correction use eager.
+
 CUDA's resident MMA weight records are unpacked
 to canonical storage when moved to XPU or CPU; XPU does not produce that layout.
 
@@ -364,6 +378,9 @@ if the image recipe pins an older one.
   `int8.supports_w4a8_linear_prequantized()` before using it directly.
   W4A8 decode on the XPU backend reports unsupported layouts, group-scale
   dtypes and missing packed-decode companions explicitly.
+  A companion advertising 3 or 5 through `int8.supports_w4a8_packed_bits(bits)`
+  also decodes that format directly for one to eight rows. Older companions
+  can run those widths through ordinary INT8 linear after weight expansion.
   Asymmetric correction retains eager. W6A8, prefill and requantization keep
   their established preparation paths.
 - Native wheels are CPython-, Torch-ABI-, and target-specific.

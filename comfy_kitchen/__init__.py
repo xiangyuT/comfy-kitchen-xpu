@@ -215,6 +215,7 @@ def sol_attn(
     block_len: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     token_aug: int = 0,
+    q_offset: int = 0,
 ) -> torch.Tensor:
     """Sol-Attn training-free sparse attention (arXiv 2607.24027).
 
@@ -224,16 +225,17 @@ def sol_attn(
     below roughly 12k tokens dense or a fused attention is usually faster.
 
     Args:
-        q, k, v: ``(B, T, H, 128)`` tensors, same shape and dtype. The fused
-            backends take bfloat16 or float16; head_dim is fixed at 128.
+        q, k, v: Q has shape ``(B, T, H, 128)``. K and V have shape
+            ``(B, Tk, H, 128)`` with ``Tk >= T``. All three share a dtype.
+            The native backend supports bfloat16 and float16.
         tau: Routing threshold in sigmas of the proxy row. Higher routes fewer
             blocks exactly: cheaper and less accurate.
         scale: Score scale; None means ``head_dim ** -0.5``.
         sink_blocks: ``[start, end)`` key blocks always attended exactly by every
             query -- conditioning rows, typically.
         sink_q: ``[start, end)`` query blocks that attend everything exactly.
-        key_bias: Per-key additive logit bias in natural log, ``(T,)``,
-            ``(B, T)`` or an SDPA-style ``(B|1, 1, 1, T)`` float or bool mask.
+        key_bias: Per-key additive logit bias in natural log, ``(Tk,)``,
+            ``(B, Tk)`` or an SDPA-style ``(B|1, 1, 1, Tk)`` float or bool mask.
             Honoured by the exact branch only, so biased blocks must be
             covered by ``sink_blocks``.
         topk_ratio: > 0 selects SLA-style top-k instead of the tau threshold:
@@ -251,6 +253,8 @@ def sol_attn(
             query block are routed individually, the highest-scoring ones outside
             the routed blocks, and attended exactly. The eager reference ignores
             it.
+        q_offset: Index of the first query in the keys, in ``[0, Tk - T]``.
+            This offset positions the band of always-exact key blocks.
 
     Returns:
         ``(B, T, H, 128)`` attention output.
@@ -265,6 +269,7 @@ def sol_attn(
         block_len,
         coarse_gate,
         int(token_aug),
+        int(q_offset),
     )
 
 
@@ -286,8 +291,9 @@ def sol_attn_chunked(
     block_len: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     token_aug: int = 0,
+    rope_split_half: bool = True,
 ):
-    """Sol attention over BF16 QKV projection chunks with bounded RMS/RoPE.
+    """Sol attention over BF16 or FP16 QKV projection chunks with bounded RMS/RoPE.
 
     Returns attention output, next K mean and next V scale. A callable producer
     is replayed twice on bootstrap and once when previous statistics are given.
@@ -295,12 +301,14 @@ def sol_attn_chunked(
     device = getattr(rope_freqs, "device", None)
     if not sol_attn_is_available(device):
         raise NotImplementedError("sol_attn_chunked requires the complete native XPU Sol sidecar")
+    # The default pairing also works with companions predating this keyword.
+    pairing = {} if rope_split_half else {"rope_split_half": False}
     return _xpu_backend.sol_attn_chunked(
         qkv_chunks, t, h, rope_freqs, qk_norm_weights, kmean, vscale,
         tau=tau, topk_ratio=topk_ratio, scale=scale,
         sink_blocks=sink_blocks, sink_q=sink_q, rope_eps=rope_eps,
         tail=tail, block_len=block_len, coarse_gate=coarse_gate,
-        token_aug=token_aug,
+        token_aug=token_aug, **pairing,
     )
 
 

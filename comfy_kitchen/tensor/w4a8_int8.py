@@ -3,7 +3,9 @@
 """Grouped W4A8 / W6A8 weights executed through the shared INT8 linear operation.
 
 Weights are ConvRot-rotated and quantized per ``group_size``. The default (``bits=4``)
-uses a symmetric Lloyd-Max codebook and FP8 group scales; ``bits=6`` stores uniform
+uses a symmetric Lloyd-Max codebook and FP8 group scales; ``bits=3`` an 8-entry
+codebook (3K/8-byte rows of a 2-bit and a 1-bit plane); ``bits=5`` uniform -15..15 levels
+(5K/8-byte rows: nibble plane + 1-bit plane); ``bits=6`` stores uniform
 6-bit codes (no codebook) in a 3K/4-byte row, at ~3x lower weight error for 1.5x the
 bytes. The bit depth is implied by the packed row width, so one layout class and one
 checkpoint format cover both. The tensor layout owns only metadata and operator
@@ -29,6 +31,7 @@ from .base import (
 from .w4a8_packed import (
     _mma_bits,
     default_w4a8_codebook,
+    resolve_mma_codebook,
     unpack_w4a8_mma_weight,
 )
 
@@ -210,9 +213,9 @@ class AsymW4A8Int8Layout(QuantizedLayout):
                 raise ValueError(
                     f"correction must have shape {(groups, n)}, got {tuple(self.correction.shape)}"
                 )
-            if self.codebook is not None and tuple(self.codebook.shape) != (16,):
+            if self.codebook is not None and tuple(self.codebook.shape) not in ((8,), (16,)):
                 raise ValueError(
-                    f"codebook must have shape (16,), got {tuple(self.codebook.shape)}"
+                    f"codebook must have shape (8,) or (16,), got {tuple(self.codebook.shape)}"
                 )
 
     @classmethod
@@ -261,7 +264,8 @@ class AsymW4A8Int8Layout(QuantizedLayout):
         if params.mma_packed and (device.type != "cuda" or torch.version.hip):
             n, k = params.orig_shape[::-1] if params.transposed else params.orig_shape
             qdata, scale = unpack_w4a8_mma_weight(qdata, n, k)
-            params = dataclasses.replace(params, scale=scale, mma_packed=False)
+            codebook = resolve_mma_codebook(qdata, k, params.codebook)
+            params = dataclasses.replace(params, scale=scale, codebook=codebook, mma_packed=False)
         return qdata, params
 
     @classmethod
@@ -311,15 +315,16 @@ class AsymW4A8Int8Layout(QuantizedLayout):
 
     @classmethod
     def dequantize(cls, qdata: torch.Tensor, params: Params) -> torch.Tensor:
-        s_rel = params.scale
+        s_rel, codebook = params.scale, params.codebook
         if params.mma_packed:
             n, k = params.orig_shape[::-1] if params.transposed else params.orig_shape
             qdata, s_rel = unpack_w4a8_mma_weight(qdata, n, k)
+            codebook = resolve_mma_codebook(qdata, k, codebook)
         return dequantize_w4a8_int8_weight(
             qdata,
             s_rel,
             params.s_channel,
-            codebook=params.codebook,
+            codebook=codebook,
             correction=params.correction,
             group_size=params.group_size,
             convrot_groupsize=params.convrot_groupsize,
@@ -379,7 +384,7 @@ class AsymW4A8Int8Layout(QuantizedLayout):
 
     @classmethod
     def bits(cls, qtensor: QuantizedTensor) -> int:
-        """Code width implied by the packed row: K/2 bytes at 4 bits, 3K/4 at 6."""
+        """Code width implied by the packed row: 3K/8, K/2, 5K/8, or 3K/4 bytes at 3, 4, 5, or 6 bits."""
         from comfy_kitchen.backends.eager.w4a8_int8 import _w4a8_geometry
 
         params = qtensor._params
