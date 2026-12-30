@@ -86,7 +86,14 @@ def deferred_is_available(device: torch.device | int | None = None, key_head_dim
     native kernels on this device: DK = DV = 128 on CUDA sm_75+ or on the HIP extension's
     supported GPUs. They otherwise compute the same result in torch."""
     if device is not None and not isinstance(device, int) and torch.device(device).type == "xpu":
-        return False
+        from .backends.xpu.decode import _device_available
+        if key_head_dim != 128 or value_head_dim != 128 or not _device_available(device):
+            return False
+        try:
+            from omni_xpu_kernel import kitchen
+            return kitchen.supports_gated_delta_deferred(CTL_INTS)
+        except (ImportError, AttributeError, TypeError):
+            return False
     if not torch.cuda.is_available():
         return False
     if device is not None and not isinstance(device, int) and torch.device(device).type != "cuda":

@@ -19,6 +19,10 @@ def _control(pending, parity, steps, branch=False):
     elif branch and steps == 8:
         parents[:8] = [-1, 0, 1, 2, 0, 1, 2, 3]
         program[:8] = [32, 4, 33, 5, 34, 6, 35, 7]
+    elif branch and steps == 16:
+        parents[:16] = [-1, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 7]
+        program[:16] = [32, 8, 33, 9, 34, 10, 35, 11, 36, 12, 37, 13, 38, 14, 39, 15]
+        slots[:9] = [0, 1, 2, 3, 4, 5, 6, 7, 15]
     return torch.tensor([pending, parity, *slots, *parents, *program],
                         device="xpu", dtype=torch.int32)
 
@@ -40,11 +44,9 @@ def test_legacy_deferred_control_rejected():
 
 
 @pytest.fixture
-def native_xpu():
+def xpu_no_triton():
     if not torch.xpu.is_available():pytest.skip("requires XPU")
     from omni_xpu_kernel import kitchen
-    if not kitchen.supports_int8_decode() or not kitchen.supports_gated_delta_deferred():
-        pytest.skip("requires native LLM companion")
     torch._dynamo.reset()
     was_disabled="triton" in registry._disabled
     registry.disable("triton")
@@ -52,6 +54,40 @@ def native_xpu():
     finally:
         torch._dynamo.reset()
         if not was_disabled:registry.enable("triton")
+
+
+@pytest.fixture
+def native_xpu(xpu_no_triton):
+    if not xpu_no_triton.supports_int8_decode():
+        pytest.skip("requires native LLM companion")
+    return xpu_no_triton
+
+
+@pytest.fixture
+def native_deferred_16(xpu_no_triton):
+    if not delta.deferred_is_available(torch.device("xpu:0")):
+        pytest.skip("requires a 16-slot deferred companion")
+    return xpu_no_triton
+
+
+def test_deferred_abi_probe_rejects_legacy(monkeypatch):
+    from comfy_kitchen.backends.xpu import decode
+    from omni_xpu_kernel import kitchen
+    monkeypatch.setattr(decode, "_device_available", lambda device: True)
+    monkeypatch.setattr(kitchen, "supports_gated_delta_deferred", lambda: True)
+    assert not delta.deferred_is_available(torch.device("xpu:0"))
+    monkeypatch.setattr(kitchen, "supports_gated_delta_deferred", lambda size: size == 26)
+    assert not delta.deferred_is_available(torch.device("xpu:0"))
+    monkeypatch.setattr(kitchen, "supports_gated_delta_deferred", lambda size: size == 50)
+    assert delta.deferred_is_available(torch.device("xpu:0"))
+
+
+def test_native_deferred_capability_and_override(native_deferred_16):
+    assert native_deferred_16.supports_gated_delta_deferred(50)
+    assert not native_deferred_16.supports_gated_delta_deferred(26)
+    assert not native_deferred_16.supports_gated_delta_deferred()
+    with ck.use_backend("eager"):
+        assert not delta.deferred_is_available(torch.device("xpu:0"))
 
 
 @pytest.mark.parametrize("dim", [64, 128, 256])
@@ -100,9 +136,9 @@ def test_public_gqa_compile_retains_native_dispatch(native_xpu):
 
 
 @pytest.mark.parametrize("dtype",[torch.bfloat16,torch.float16,torch.float32])
-@pytest.mark.parametrize("steps",[1,4,8])
+@pytest.mark.parametrize("steps",[1,4,8,16])
 @pytest.mark.parametrize("branch", [False, True])
-def test_native_deferred_matches_upstream_torch_replay(native_xpu,dtype,steps,branch):
+def test_native_deferred_matches_upstream_torch_replay(native_deferred_16,dtype,steps,branch,monkeypatch):
     torch.manual_seed(173)
     b,h,hk,d,hd=2,6,2,128,64
     channels=2*hk*d+h*d
@@ -117,8 +153,20 @@ def test_native_deferred_matches_upstream_torch_replay(native_xpu,dtype,steps,br
     for buf in (qkv,proj,gates,sums):buf.zero_()
     rq,rp,rg,rs=(t.clone() for t in (qkv,proj,gates,sums))
     ctl=_control(0,0,steps,branch)
-    assert not delta.deferred_is_available(torch.device("xpu:0"))
-    for parity,pending in [(0,0),(1,min(steps,3)),(0,max(0,min(steps,3)-1)),(1,0)]:
+    assert delta.deferred_is_available(torch.device("xpu:0"))
+    calls=[]
+    native_conv=native_deferred_16.deltanet_conv_deferred
+    native_delta=native_deferred_16.gated_delta_decode_deferred
+    def tracked_conv(*args,**kwargs):
+        calls.append("conv")
+        return native_conv(*args,**kwargs)
+    def tracked_delta(*args,**kwargs):
+        calls.append("delta")
+        return native_delta(*args,**kwargs)
+    monkeypatch.setattr(native_deferred_16,"deltanet_conv_deferred",tracked_conv)
+    monkeypatch.setattr(native_deferred_16,"gated_delta_decode_deferred",tracked_delta)
+    max_pending = 9 if branch and steps == 16 else min(steps,3) if branch else steps
+    for parity,pending in [(0,0),(1,max_pending),(0,max(0,max_pending-1)),(1,0)]:
         ctl.copy_(_control(pending,parity,steps,branch))
         x=torch.randn(b,steps,hd,device="xpu",dtype=dtype)
         projections=torch.randn(b,steps,channels,device="xpu",dtype=dtype)*.2
@@ -127,15 +175,16 @@ def test_native_deferred_matches_upstream_torch_replay(native_xpu,dtype,steps,br
         expected=delta._decode_deferred_torch(x,wa,wb,dt,gd,ref_state,hk*d,hk,d**-.5,
             z,nw,1e-6,rq,rg,rs,ctl)
         delta.deltanet_conv_step_deferred(projections,conv,cw,cb,proj,qkv,ctl)
-        actual=delta.gated_delta_decode_deferred(x,wa,wb,dt,gd,state,hk*d,hk,d**-.5,
-            z,nw,1e-6,qkv,gates,sums,ctl)
         tol=1e-5 if dtype==torch.float32 else .01
-        torch.testing.assert_close(actual,expected,rtol=tol,atol=tol)
-        torch.testing.assert_close(state,ref_state,rtol=tol,atol=tol*.1)
         torch.testing.assert_close(conv,ref_conv,rtol=0,atol=0)
         torch.testing.assert_close(proj,rp,rtol=0,atol=0)
         torch.testing.assert_close(qkv,rq,rtol=tol,atol=tol)
+        actual=delta.gated_delta_decode_deferred(x,wa,wb,dt,gd,state,hk*d,hk,d**-.5,
+            z,nw,1e-6,qkv,gates,sums,ctl)
+        torch.testing.assert_close(actual,expected,rtol=tol,atol=tol)
+        torch.testing.assert_close(state,ref_state,rtol=tol,atol=tol*.1)
         # Matching state after pending=0 also proves the current chain remains uncommitted.
+    assert calls == ["conv", "delta"] * 4
 
 
 def test_decode_admission_respects_native_capability_and_override(monkeypatch):
@@ -153,7 +202,7 @@ def test_decode_admission_respects_native_capability_and_override(monkeypatch):
 
 
 @pytest.mark.parametrize("magnitude",[0.,1e-8])
-def test_deferred_zero_and_small_qk_normalization(native_xpu,magnitude):
+def test_deferred_zero_and_small_qk_normalization(native_deferred_16,magnitude):
     x=torch.zeros(1,2,8,device="xpu",dtype=torch.bfloat16)
     w=torch.zeros(2,8,device="xpu",dtype=x.dtype)
     dt=torch.zeros(2,device="xpu");gd=-torch.ones_like(dt)
@@ -169,8 +218,9 @@ def test_deferred_zero_and_small_qk_normalization(native_xpu,magnitude):
     assert torch.equal(state,before)
 
 
-def test_deferred_graph_replays_device_parity_and_accepted_prefix(native_xpu):
-    b,s,h,hk,d,hd=1,4,2,1,128,32;c=512
+@pytest.mark.parametrize("steps", [4, 16])
+def test_deferred_graph_replays_device_parity_and_accepted_prefix(native_deferred_16,steps):
+    b,s,h,hk,d,hd=1,steps,2,1,128,32;c=512
     dtype=torch.bfloat16
     x=torch.randn(b,s,hd,device="xpu",dtype=dtype)
     projections=torch.randn(b,s,c,device="xpu",dtype=dtype)*.1
@@ -190,7 +240,7 @@ def test_deferred_graph_replays_device_parity_and_accepted_prefix(native_xpu):
     graph=torch.xpu.XPUGraph()
     with torch.xpu.graph(graph):out=call()
     rc,rs,rq,rp,rg,rss=(a.clone() for a in (conv,state,qkv,proj,gates,sums))
-    for parity,pending in [(1,0),(0,4),(1,2),(0,0)]:
+    for parity,pending in [(1,0),(0,s),(1,2),(0,0)]:
         ctl.copy_(_control(pending,parity,s))
         delta._conv_deferred_torch(projections,rc,cw,None,rp,rq,ctl)
         expected=delta._decode_deferred_torch(x,w,w,dt,gd,rs,d,hk,d**-.5,z,nw,1e-6,rq,rg,rss,ctl)
@@ -198,6 +248,42 @@ def test_deferred_graph_replays_device_parity_and_accepted_prefix(native_xpu):
         torch.testing.assert_close(out,expected,rtol=.01,atol=.002)
         torch.testing.assert_close(state,rs,rtol=.01,atol=.001)
         torch.testing.assert_close(conv,rc,rtol=0,atol=0)
+
+
+def test_deferred_fullgraph_uses_native_operators(native_deferred_16):
+    batch,steps,heads,key_heads,dim,hidden=1,16,2,1,128,32
+    channels=2*key_heads*dim+heads*dim
+    dtype=torch.bfloat16
+    x=torch.randn(batch,steps,hidden,device="xpu",dtype=dtype)
+    projections=torch.randn(batch,steps,channels,device="xpu",dtype=dtype)*.1
+    weight=torch.randn(heads,hidden,device="xpu",dtype=dtype)*.05
+    dt=torch.zeros(heads,device="xpu");decay=-torch.ones_like(dt)
+    z=torch.randn(batch,steps,heads*dim,device="xpu",dtype=dtype)
+    norm=torch.ones(dim,device="xpu",dtype=dtype)
+    conv_weight=torch.randn(channels,4,device="xpu",dtype=dtype)*.1
+    state=torch.randn(batch,heads,dim,dim,device="xpu")*.01
+    conv=torch.zeros(batch,channels,3,device="xpu",dtype=dtype)
+    qkv,proj,gates,sums=delta.deferred_buffers(batch,channels,heads,key_heads,dtype,x.device)
+    for buf in (qkv,proj,gates,sums):buf.zero_()
+    ref_state=state.clone();ref_conv=conv.clone()
+    ref_qkv,ref_proj,ref_gates,ref_sums=(buf.clone() for buf in (qkv,proj,gates,sums))
+    ctl=_control(0,0,steps)
+    delta._conv_deferred_torch(projections,ref_conv,conv_weight,None,ref_proj,ref_qkv,ctl)
+    expected=delta._decode_deferred_torch(x,weight,weight,dt,decay,ref_state,dim,key_heads,dim**-.5,
+        z,norm,1e-6,ref_qkv,ref_gates,ref_sums,ctl)
+    graphs=[]
+    def backend(graph,inputs):
+        graphs.append(graph.code)
+        return graph.forward
+    def run(projections,x,ctl):
+        delta.deltanet_conv_step_deferred(projections,conv,conv_weight,None,proj,qkv,ctl)
+        return delta.gated_delta_decode_deferred(x,weight,weight,dt,decay,state,dim,key_heads,dim**-.5,
+            z,norm,1e-6,qkv,gates,sums,ctl)
+    actual=torch.compile(run,backend=backend,fullgraph=True)(projections,x,ctl)
+    torch.testing.assert_close(actual,expected,rtol=.01,atol=.002)
+    torch.testing.assert_close(state,ref_state,rtol=.01,atol=.001)
+    assert any("kitchen_deltanet_conv_deferred" in graph and
+               "kitchen_gated_delta_decode_deferred" in graph for graph in graphs)
 
 
 def test_public_tree_attention_lse_and_compile(native_xpu):

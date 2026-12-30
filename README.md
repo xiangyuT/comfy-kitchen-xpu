@@ -355,9 +355,8 @@ if the image recipe pins an older one.
 
 - Intel XPU support remains experimental and is not an upstream Comfy Kitchen
   release claim.
-- Deferred Gated Delta uses the PyTorch fallback on XPU because the current
-  native companion uses an incompatible 8-slot control ABI; upstream 0.2.45
-  uses 16 slots.
+- Deferred Gated Delta requires a native companion supporting the 16-slot
+  control ABI. Older 8-slot companions use the PyTorch fallback on XPU.
 - NVFP4 and MXFP8 currently use fallback implementations on XPU and remain
   native-kernel gaps. AWQ dtypes outside the native FP16/BF16 path use eager.
 - W4A8 packed decode requires a companion exporting
