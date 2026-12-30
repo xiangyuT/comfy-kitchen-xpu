@@ -591,7 +591,7 @@ def validate_w4a8_operands(
     if group_size < 4 or (16 % group_size != 0 and group_size % 16 != 0):
         raise ValueError(f"group_size={group_size} must be >=4 and divide 16 or be a multiple of 16")
     n, k, bits = _w4a8_geometry(qdata, s_rel, group_size)  # k = groups * group_size
-    if bits in _UNIFORM_LEVELS and (codebook is not None or correction is not None):
+    if bits in (5, 6) and (codebook is not None or correction is not None):
         raise ValueError(f"{bits}-bit storage is uniform and symmetric: no codebook or correction")
     if bits == 3 and (codebook is None or correction is not None):
         raise ValueError("3-bit storage needs its 8-entry codebook and has no correction")
@@ -607,8 +607,9 @@ def validate_w4a8_operands(
         raise ValueError(f"s_channel must have shape {(n,)}, got {tuple(s_channel.shape)}")
     if correction is not None and tuple(correction.shape) != (groups, n):
         raise ValueError(f"correction must have shape {(groups, n)}, got {tuple(correction.shape)}")
-    if codebook is not None and tuple(codebook.shape) != (_CODEBOOK_LEVELS.get(bits, 16),):
-        raise ValueError(f"codebook must have shape ({_CODEBOOK_LEVELS.get(bits, 16)},), got {tuple(codebook.shape)}")
+    codebook_levels = 8 if bits == 3 else 16
+    if codebook is not None and tuple(codebook.shape) != (codebook_levels,):
+        raise ValueError(f"codebook must have shape ({codebook_levels},), got {tuple(codebook.shape)}")
     return n, k, bits
 
 

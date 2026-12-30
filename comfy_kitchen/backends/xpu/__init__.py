@@ -433,9 +433,21 @@ if _AVAILABLE:
         _SOL_ERROR = f"{type(exc).__name__}: {exc}"
 
 
+def _sol_xpu_call_rule(kwargs):
+    if kwargs.get("q_offset", 0) != 0 or kwargs.get("key_order_from") is not None:
+        return ValidationResult.fail("q_offset", "XPU Sol does not support offset or reordered keys")
+    if kwargs["q"].shape[1] != kwargs["k"].shape[1]:
+        return ValidationResult.fail("k", "XPU Sol requires equal query and key lengths")
+    return ValidationResult.ok()
+
+
 if _AVAILABLE:
     if _SOL_AVAILABLE:
-        sol_attn = _sol.sol_attn
+        def sol_attn(*args, q_offset=0, key_order_from=None, **kwargs):
+            if q_offset != 0 or key_order_from is not None:
+                raise ValueError("XPU Sol does not support offset or reordered keys")
+            return _sol.sol_attn(*args, **kwargs)
+
         sol_attn_chunked = _sol.sol_attn_chunked
     if _INT8_AVAILABLE:
         quantize_int8_tensorwise = _int8.quantize_int8_tensorwise
@@ -1397,7 +1409,7 @@ def _build_constraints() -> dict[str, FunctionConstraints]:
                 shape_rules=(ExactDims(4),),
             ) for name in ("q", "k", "v")},
             default_devices=xpu,
-            call_rules=(sol_attn_common_call_rule,),
+            call_rules=(sol_attn_common_call_rule, _sol_xpu_call_rule),
         )
     return capabilities
 

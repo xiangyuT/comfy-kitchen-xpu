@@ -20,7 +20,7 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/xiangyuT/comfy-kitchen-xpu"
+Homepage = "https://github.com/zhm-algo/comfy-kitchen-xpu"
 Upstream = "https://github.com/Comfy-Org/comfy-kitchen"
 
 [project.optional-dependencies]

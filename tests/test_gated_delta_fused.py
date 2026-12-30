@@ -70,8 +70,8 @@ def test_gated_delta_capability_dispatch(monkeypatch, capability, expected):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: capability)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _index: props)
-    monkeypatch.setattr(gated_delta_module._cuda_backend, "_EXT_AVAILABLE", True)
-    monkeypatch.setattr(gated_delta_module._cuda_backend, "_C", ext)
+    backend = type("Backend", (), {"_EXT_AVAILABLE": True, "_C": ext})()
+    monkeypatch.setattr(gated_delta_module, "_get_cuda_backend", lambda: backend)
     gated_delta_module._device_optin.clear()
     assert gated_delta_module.is_available() is expected
 

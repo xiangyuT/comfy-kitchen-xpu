@@ -65,6 +65,22 @@ def test_public_custom_op_compile_shape_and_dtype():
     assert output.is_contiguous()
 
 
+@pytest.mark.parametrize("offset", [0, 16])
+def test_query_offset_uses_eager_fallback(monkeypatch, offset):
+    q=torch.randn((1,65,2,128),device="xpu",dtype=torch.bfloat16)
+    k=torch.randn((1,96,2,128),device="xpu",dtype=q.dtype)
+    v=torch.randn_like(k)
+    def unexpected_native(*args, **kwargs):
+        pytest.fail("offset attention must not use the XPU sidecar")
+    monkeypatch.setattr(ck._xpu_backend,"sol_attn",unexpected_native)
+    with ck.use_backend("eager"):
+        expected=ck.sol_attn(q,k,v,q_offset=offset)
+    actual=ck.sol_attn(q,k,v,q_offset=offset)
+    torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+    with pytest.raises(ck.NoCapableBackendError, match="key_order_from"):
+        ck.sol_attn(q,k,v,key_order_from=0)
+
+
 @pytest.mark.parametrize("bootstrap",[False,True])
 def test_public_chunked_factory_replay_and_input_ownership(bootstrap):
     t,h=257,3;gen=torch.Generator(device="xpu").manual_seed(20333)

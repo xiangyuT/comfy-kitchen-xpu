@@ -63,8 +63,8 @@ def test_situ_old_companion_prepares_before_native_linear(monkeypatch):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("bits", [4, 6])
-def test_w4_w6_situ_native_quantization_and_fullgraph(bits, monkeypatch):
+@pytest.mark.parametrize("bits", [3, 4, 5, 6])
+def test_grouped_situ_native_quantization_and_fullgraph(bits, monkeypatch):
     from comfy_kitchen.tensor import QuantizedTensor
     from omni_xpu_kernel import kitchen
 
