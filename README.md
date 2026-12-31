@@ -158,6 +158,25 @@ Companions exporting only `na3d` retain their three non-causal windows
 
 The eight RoPE functions also have in-place forms with the same XPU coverage.
 
+XPU Sol attention supports rectangular Q/K through the existing sidecar when
+`q_offset` is 64-aligned and each partial Q block can be exactly repeated to
+fill its physical K block. This adapter pads Q to K's length, so its work and
+temporary memory scale with K's length; the sidecar's quantized routing remains approximate. These
+rectangular calls require `token_aug=0`. Other offsets and query tails retain
+the Torch fallback, whose reference ignores `token_aug`.
+
+For the measured B70 BF16 profile with batch 1, 4 heads, D128, K=8192,
+Q=64 or 128, offset 64, `topk_ratio=.25` and `sink_blocks=[0,1]`, automatic
+dispatch prefers Torch when it is available. The Q=128 Torch path improved
+Graph time but used more temporary memory and was slower for ordinary calls
+in the measured case. Use `ck.use_backend("xpu")` to retain the lower-memory
+native route, or disable `eager` when Torch is unavailable.
+
+`key_order_from` on XPU is accepted only when `sink_blocks` or `sink_q`
+forces every attention pair to be exact, where row reordering is mathematically
+unnecessary. Sparse row reordering remains unsupported and is rejected rather
+than silently ignored.
+
 The `zero_pad`/`out`/strided-view forms for Conv3D and GroupNorm remain
 available. W4A8 and W6A8 use the upstream packed layout and quantization
 contract. Native capabilities depend on the installed companion wheel.

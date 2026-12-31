@@ -433,20 +433,101 @@ if _AVAILABLE:
         _SOL_ERROR = f"{type(exc).__name__}: {exc}"
 
 
+def _sol_exact_order_equivalent(kwargs):
+    start = kwargs.get("key_order_from")
+    if start is None:
+        return False
+    q, k = kwargs["q"], kwargs["k"]
+    tokens = q.shape[1]
+    if (start < 0 or start % 64 or start >= tokens or k.shape[1] != tokens
+            or kwargs.get("q_offset", 0) or kwargs.get("token_aug", 0)
+            or any(kwargs.get(name) is not None for name in ("block_len", "key_bias", "coarse_gate"))):
+        return False
+    blocks = (tokens + 63) // 64
+    for name in ("sink_blocks", "sink_q"):
+        sink = kwargs.get(name)
+        if sink is not None and len(sink) == 2 and sink[0] == 0 and sink[1] >= blocks:
+            return True
+    return False
+
+
+def _sol_rectangular_tail(tokens, key_tokens, offset):
+    if offset < 0 or offset % 64 or tokens <= 0 or offset + tokens > key_tokens:
+        return None
+    tail = tokens % 64
+    if not tail:
+        return 0
+    block_start = offset + tokens - tail
+    physical = min(64, key_tokens - block_start)
+    return physical - tail if physical % tail == 0 else None
+
+
+def _sol_prefer_eager(kwargs):
+    q, k = kwargs["q"], kwargs["k"]
+    if (registry.get_backend_override() is not None or not registry.is_available("eager")
+            or "eager" not in registry.selection_state()[0]):
+        return False
+    if (q.dtype != torch.bfloat16 or q.shape[0] != 1 or q.shape[1] not in (64, 128)
+            or q.shape[2:] != (4, 128) or k.shape[1] != 8192
+            or kwargs.get("q_offset", 0) != 64 or kwargs.get("topk_ratio", 0) != .25
+            or tuple(kwargs.get("sink_blocks") or (0, 0)) != (0, 1)
+            or tuple(kwargs.get("sink_q") or (0, 0)) != (0, 0)
+            or kwargs.get("key_bias") is not None or not kwargs.get("tail", True)
+            or kwargs.get("scale") is not None):
+        return False
+    from .decode import _b70_devices
+    index = q.device.index
+    devices = _b70_devices()
+    return index is not None and 0 <= index < len(devices) and devices[index]
+
+
 def _sol_xpu_call_rule(kwargs):
-    if kwargs.get("q_offset", 0) != 0 or kwargs.get("key_order_from") is not None:
-        return ValidationResult.fail("q_offset", "XPU Sol does not support offset or reordered keys")
-    if kwargs["q"].shape[1] != kwargs["k"].shape[1]:
-        return ValidationResult.fail("k", "XPU Sol requires equal query and key lengths")
+    if kwargs.get("key_order_from") is not None and not _sol_exact_order_equivalent(kwargs):
+        return ValidationResult.fail("key_order_from", "XPU Sol does not support reordered keys")
+    q_tokens, k_tokens = kwargs["q"].shape[1], kwargs["k"].shape[1]
+    offset = kwargs.get("q_offset", 0)
+    if q_tokens != k_tokens:
+        if _sol_rectangular_tail(q_tokens, k_tokens, offset) is None:
+            return ValidationResult.fail("q_offset", "XPU Sol needs aligned query blocks with an exactly repeatable tail")
+        if kwargs.get("token_aug", 0):
+            return ValidationResult.fail("token_aug", "XPU rectangular Sol does not support token augmentation")
+        if _sol_prefer_eager(kwargs):
+            return ValidationResult.fail("q", "B70 short-query profile prefers the eager backend")
     return ValidationResult.ok()
 
 
 if _AVAILABLE:
     if _SOL_AVAILABLE:
-        def sol_attn(*args, q_offset=0, key_order_from=None, **kwargs):
-            if q_offset != 0 or key_order_from is not None:
-                raise ValueError("XPU Sol does not support offset or reordered keys")
-            return _sol.sol_attn(*args, **kwargs)
+        def sol_attn(q, k, v, tau=1.0, scale=None, sink_blocks=None, sink_q=None, key_bias=None,
+                 topk_ratio=0.0, tail=True, block_len=None, coarse_gate=None, token_aug=0,
+                 *, q_offset=0, key_order_from=None):
+            kwargs = dict(tau=tau, scale=scale, sink_blocks=sink_blocks, sink_q=sink_q, key_bias=key_bias,
+                  topk_ratio=topk_ratio, tail=tail, block_len=block_len,
+                  coarse_gate=coarse_gate, token_aug=token_aug)
+            if (key_order_from is not None
+                    and not _sol_exact_order_equivalent(dict(q=q, k=k, q_offset=q_offset,
+                                                             key_order_from=key_order_from, **kwargs))):
+                raise ValueError("XPU Sol does not support reordered keys")
+            if q.shape[1] == k.shape[1]:
+                if q_offset != 0:
+                    raise ValueError("XPU Sol offset must lie inside the key sequence")
+                return _sol.sol_attn(q, k, v, **kwargs)
+            extra = _sol_rectangular_tail(q.shape[1], k.shape[1], q_offset)
+            if (extra is None or kwargs.get("token_aug", 0) or kwargs.get("block_len") is not None
+                    or kwargs.get("coarse_gate") is not None):
+                raise ValueError("XPU rectangular Sol needs aligned query blocks with an exactly repeatable tail")
+            padded = torch.zeros(k.shape, dtype=q.dtype, device=q.device)
+            padded[:, q_offset:q_offset + q.shape[1]].copy_(q)
+            if extra:
+                tail = q.shape[1] % 64
+                padded[:, q_offset + q.shape[1]:q_offset + q.shape[1] + extra].copy_(
+                    q[:, -tail:].repeat(1, extra // tail, 1, 1))
+            query_blocks = (q.shape[1] + 63) // 64
+            sink_start, sink_end = kwargs.get("sink_q") or (0, 0)
+            shift = q_offset // 64
+            kwargs["sink_q"] = (shift + min(sink_start, query_blocks), shift + min(sink_end, query_blocks))
+            output = _sol.sol_attn(padded, k, v, **kwargs)
+            return output[:, q_offset:q_offset + q.shape[1]].contiguous()
 
         sol_attn_chunked = _sol.sol_attn_chunked
     if _INT8_AVAILABLE:
