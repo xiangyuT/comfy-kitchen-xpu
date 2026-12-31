@@ -164,6 +164,18 @@ contract. Native capabilities depend on the installed companion wheel.
 Use `ck.list_backends()["xpu"]["capabilities"]` for registry operators and the
 decode APIs' `is_available` functions for their separate native entry points.
 
+XPU GQA decode splits queries longer than eight rows into native calls. Ring
+windows additionally require a companion exporting `decode_attention_window`;
+older companions use the Torch fallback. Tree and step merge still fall back
+to Torch for more than eight rows. For the measured B70 BF16 profiles with
+batch 1 and `(heads, kv_heads, head_dim, capacity)` equal to `(16, 4, 128, 4096)`
+or `(32, 4, 256, 16384)`, automatic dispatch uses Torch for the measured slow
+16-row non-ring and full-window cases, as well as the latter profile's 8-row
+full-window case. Other shapes retain their existing dispatch. These Torch
+paths can use more temporary device memory; `ck.use_backend("xpu")` retains native decode
+for memory-constrained workloads. `ck.use_backend("eager")` selects Torch.
+Native ring performance varies with window, shape, and Graph execution.
+
 ### SiTU activation
 
 `input_act="situ"` consumes `[hidden | gate]` halves and halves the input width.

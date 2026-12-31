@@ -241,16 +241,36 @@ def flash_attention_decode_gqa(
     if window < 0 or window > kv_capacity or (window and causal and window + query_length - 1 > kv_capacity):
         raise ValueError("ring decode requires capacity >= window + query_length - 1")
     native_dims = (64, 128, 256) if q.device.type == "xpu" else (128, 256)
+    xpu_window = False
+    if window and q.device.type == "xpu":
+        from .backends.xpu.decode import window_is_available
+        xpu_window = window_is_available()
     if (head_dim not in native_dims or not flash_attention_decode_gqa_is_available(q.device, q.dtype)
-            or (window and (q.dtype != torch.bfloat16 or q.device.type == "xpu"))
-            or (q.device.type == "xpu" and query_length > 8)):
+            or (window and (q.dtype != torch.bfloat16 or (q.device.type == "xpu" and not xpu_window)))):
         output, softmax_lse = _decode_gqa_torch(q, k, v, kv_lengths, causal, window)
         if return_lse:
             return output, softmax_lse
         return output
     if q.device.type == "xpu":
-        from .backends.xpu.decode import gqa
-        return gqa(q, k, v, kv_lengths, return_lse=return_lse, causal=causal)
+        from .backends.xpu.decode import _validate, gqa, prefer_torch_decode
+        if prefer_torch_decode(q, k, window):
+            _validate(q, k, v, kv_lengths)
+            output, softmax_lse = _decode_gqa_torch(q, k, v, kv_lengths, causal, window)
+            return (output, softmax_lse) if return_lse else output
+        if query_length > 8:
+            outputs, lses = [], []
+            lengths = kv_lengths
+            if causal:
+                lengths = kv_lengths.clamp_min(0).to(torch.int64) if window else kv_lengths.clamp(0, kv_capacity)
+            for start in range(0, query_length, 8):
+                end = min(start + 8, query_length)
+                chunk_lengths = lengths - (query_length - end) if causal else lengths
+                output, lse = gqa(q[:, :, start:end], k, v, chunk_lengths, return_lse=True, causal=causal, window=window)
+                outputs.append(output)
+                lses.append(lse)
+            output = torch.cat(outputs, dim=1)
+            return (output, torch.cat(lses, dim=2)) if return_lse else output
+        return gqa(q, k, v, kv_lengths, return_lse=return_lse, causal=causal, window=window)
     if _hip_backend is None and q.dtype in (torch.float16, torch.float32):
         output, softmax_lse = _turing_cache_decode(q, k, v, kv_lengths, causal)
         return (output, softmax_lse) if return_lse else output

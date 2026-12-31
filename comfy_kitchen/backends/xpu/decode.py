@@ -1,5 +1,7 @@
 """Kitchen decode adapters for Omni's native SYCL core."""
 
+from functools import lru_cache
+
 import torch
 
 from comfy_kitchen.registry import registry
@@ -10,6 +12,16 @@ def _device_count():
     # XPU topology is fixed after runtime initialization. Keep only this
     # non-Tensor hardware query constant; backend overrides remain observable.
     return torch.xpu.device_count()
+
+
+@torch.compiler.assume_constant_result
+def _b70_devices():
+    return _cached_b70_devices()
+
+
+@lru_cache(maxsize=1)
+def _cached_b70_devices():
+    return tuple("b70" in torch.xpu.get_device_name(index).lower() for index in range(_device_count()))
 
 
 def _device_available(device):
@@ -37,6 +49,30 @@ def is_available(device, dtype=torch.bfloat16):
         return False
 
 
+def window_is_available():
+    try:
+        from omni_xpu_kernel import kitchen
+        return kitchen.supports_decode_attention_window()
+    except (ImportError, AttributeError):
+        return False
+
+
+def prefer_torch_decode(q, k, window):
+    if registry.get_backend_override() is not None:
+        return False
+    batch, heads, rows, dim = q.shape
+    _, kv_heads, capacity, _ = k.shape
+    profile = (batch, heads, kv_heads, dim, capacity)
+    if profile not in ((1, 16, 4, 128, 4096), (1, 32, 4, 256, 16384)):
+        return False
+    if not ((rows == 16 and window in (0, capacity))
+            or (profile == (1, 32, 4, 256, 16384) and rows == 8 and window == capacity)):
+        return False
+    index = q.device.index
+    devices = _b70_devices()
+    return index is not None and 0 <= index < len(devices) and devices[index]
+
+
 def int8_is_available(device):
     if not _device_available(device):
         return False
@@ -47,11 +83,14 @@ def int8_is_available(device):
         return False
 
 
-def gqa(q, k, v, lengths, return_lse=False, causal=True):
+def gqa(q, k, v, lengths, return_lse=False, causal=True, window=0):
     from omni_xpu_kernel import kitchen
 
     _validate(q, k, v, lengths)
-    output, lse = kitchen.decode_attention(q, k, v, lengths, causal)
+    if window:
+        output, lse = kitchen.decode_attention_window(q, k, v, lengths, causal, window)
+    else:
+        output, lse = kitchen.decode_attention(q, k, v, lengths, causal)
     return (output, lse) if return_lse else output
 
 

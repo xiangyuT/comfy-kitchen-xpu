@@ -70,6 +70,13 @@ def native_deferred_16(xpu_no_triton):
     return xpu_no_triton
 
 
+@pytest.fixture
+def native_ring_xpu(xpu_no_triton):
+    if not getattr(xpu_no_triton, "supports_decode_attention_window", lambda: False)():
+        pytest.skip("requires a ring decode companion")
+    return xpu_no_triton
+
+
 def test_deferred_abi_probe_rejects_legacy(monkeypatch):
     from comfy_kitchen.backends.xpu import decode
     from omni_xpu_kernel import kitchen
@@ -101,6 +108,273 @@ def test_native_decode_public_route(native_xpu, dim):
     legacy=ck.flash_attention_decode(q[:,:,:1].transpose(1,2),k.transpose(1,2),v.transpose(1,2),length)
     expected=native_xpu.decode_attention(q[:,:,:1],k,v,length,False)[0]
     torch.testing.assert_close(legacy,expected.reshape_as(legacy),rtol=0,atol=0)
+
+
+@pytest.mark.parametrize("rows", [9, 16, 19])
+@pytest.mark.parametrize("causal", [False, True])
+def test_native_decode_long_query_chunks(native_xpu, monkeypatch, rows, causal):
+    flash = importlib.import_module("comfy_kitchen.flash_attention")
+    q = torch.randn(4, 4, rows, 128, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(4, 2, 49, 128, device="xpu", dtype=q.dtype)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([0, 5, 49, 80], device="xpu", dtype=torch.int64)
+    expected, expected_lse = flash._decode_gqa_torch(q, k, v, lengths, causal)
+    calls = []
+    native = native_xpu.decode_attention
+    def tracked(query, *args):
+        calls.append(query.shape[2])
+        return native(query, *args)
+    monkeypatch.setattr(native_xpu, "decode_attention", tracked)
+    monkeypatch.setattr(flash, "_decode_gqa_torch", lambda *args: pytest.fail("unexpected fallback"))
+    out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, True, causal)
+    assert calls == [min(8, rows - start) for start in range(0, rows, 8)]
+    torch.testing.assert_close(out, expected, rtol=.01, atol=.003)
+    torch.testing.assert_close(lse, expected_lse, rtol=1e-4, atol=.001)
+
+
+def test_native_decode_long_query_graph_and_compile(native_xpu):
+    flash = importlib.import_module("comfy_kitchen.flash_attention")
+    q = torch.randn(1, 4, 16, 128, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 65, 128, device="xpu", dtype=q.dtype)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([16], device="xpu", dtype=torch.int32)
+    def call():
+        return ck.flash_attention_decode_gqa(q, k, v, lengths, True, True)
+    call(); call(); torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        out, lse = call()
+    for length in (0, 5, 16, 65, 90, 12):
+        lengths.fill_(length)
+        graph.replay(); torch.xpu.synchronize()
+        expected, expected_lse = flash._decode_gqa_torch(q, k, v, lengths, True)
+        torch.testing.assert_close(out, expected, rtol=.01, atol=.003)
+        torch.testing.assert_close(lse, expected_lse, rtol=1e-4, atol=.001)
+    graphs = []
+    def backend(gm, inputs):
+        graphs.append(gm.code)
+        return gm.forward
+    compiled = torch.compile(ck.flash_attention_decode_gqa, backend=backend, fullgraph=True)
+    actual, actual_lse = compiled(q, k, v, lengths, True, True)
+    torch.testing.assert_close(actual, expected, rtol=.01, atol=.003)
+    torch.testing.assert_close(actual_lse, expected_lse, rtol=1e-4, atol=.001)
+    assert any("omni_xpu.kitchen_decode_attention" in code for code in graphs)
+
+
+def test_ring_decode_legacy_companion_falls_back(native_xpu, monkeypatch):
+    flash = importlib.import_module("comfy_kitchen.flash_attention")
+    from comfy_kitchen.backends.xpu import decode
+    q = torch.randn(1, 4, 8, 128, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 33, 128, device="xpu", dtype=q.dtype)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([67], device="xpu", dtype=torch.int32)
+    expected, expected_lse = flash._decode_gqa_torch(q, k, v, lengths, True, 25)
+    monkeypatch.setattr(decode, "window_is_available", lambda: False)
+    monkeypatch.setattr(native_xpu, "decode_attention", lambda *args: pytest.fail("unexpected native route"))
+    out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, True, True, 25)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(lse, expected_lse, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("window", [0, 25])
+def test_long_decode_respects_eager_override(native_xpu, monkeypatch, window):
+    flash = importlib.import_module("comfy_kitchen.flash_attention")
+    q = torch.randn(1, 4, 16, 128, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 49, 128, device="xpu", dtype=q.dtype)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([49], device="xpu", dtype=torch.int32)
+    expected, expected_lse = flash._decode_gqa_torch(q, k, v, lengths, True, window)
+    monkeypatch.setattr(native_xpu, "decode_attention", lambda *args: pytest.fail("unexpected native route"))
+    monkeypatch.setattr(native_xpu, "decode_attention_window", lambda *args: pytest.fail("unexpected native route"), raising=False)
+    with ck.use_backend("eager"):
+        out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, True, True, window)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(lse, expected_lse, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("heads,dim,capacity,rows,window", [
+    (16, 128, 4096, 16, 0),
+    (16, 128, 4096, 16, 4096),
+    (32, 256, 16384, 16, 0),
+    (32, 256, 16384, 8, 16384),
+    (32, 256, 16384, 16, 16384),
+])
+def test_b70_measured_slow_paths_use_torch(native_ring_xpu, monkeypatch, heads, dim, capacity, rows, window):
+    if "b70" not in torch.xpu.get_device_name(0).lower():
+        pytest.skip("B70 performance policy")
+    flash = importlib.import_module("comfy_kitchen.flash_attention")
+    q = torch.randn(1, heads, rows, dim, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(1, 4, capacity, dim, device="xpu", dtype=q.dtype)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([2 * capacity + 1 if window else capacity], device="xpu", dtype=torch.int64)
+    calls = []
+    reference = flash._decode_gqa_torch
+    def tracked(*args):
+        calls.append(True)
+        return reference(*args)
+    monkeypatch.setattr(flash, "_decode_gqa_torch", tracked)
+    out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, True, not bool(window), window)
+    assert calls == [True]
+    expected, expected_lse = reference(q, k, v, lengths, not bool(window), window)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(lse, expected_lse, rtol=0, atol=0)
+    calls.clear()
+    with ck.use_backend("xpu"):
+        native_out, native_lse = ck.flash_attention_decode_gqa(q, k, v, lengths, True, not bool(window), window)
+    assert calls == []
+    torch.testing.assert_close(native_out, expected, rtol=.01, atol=.003)
+    torch.testing.assert_close(native_lse, expected_lse, rtol=1e-4, atol=.001)
+
+
+def test_gqa_performance_policy_scope_and_override(monkeypatch):
+    from types import SimpleNamespace
+    from comfy_kitchen.backends.xpu import decode
+    monkeypatch.setattr(decode, "_b70_devices", lambda: (True, False))
+    q = SimpleNamespace(shape=(1, 16, 16, 128), device=torch.device("xpu:0"))
+    k = SimpleNamespace(shape=(1, 4, 4096, 128))
+    assert decode.prefer_torch_decode(q, k, 0)
+    assert decode.prefer_torch_decode(q, k, 4096)
+    assert not decode.prefer_torch_decode(q, k, 256)
+    q.device = torch.device("xpu:1")
+    assert not decode.prefer_torch_decode(q, k, 0)
+    q.device = torch.device("xpu:0")
+    q.shape = (1, 16, 8, 128)
+    assert not decode.prefer_torch_decode(q, k, 4096)
+    q.shape = (1, 16, 16, 128)
+    k.shape = (1, 4, 4097, 128)
+    assert not decode.prefer_torch_decode(q, k, 0)
+    k.shape = (1, 4, 4096, 128)
+    with ck.use_backend("xpu"):
+        assert not decode.prefer_torch_decode(q, k, 0)
+
+
+def test_b70_long_decode_policy_graph_compile_and_native_override(native_xpu, monkeypatch):
+    if "b70" not in torch.xpu.get_device_name(0).lower():
+        pytest.skip("B70 performance policy")
+    flash = importlib.import_module("comfy_kitchen.flash_attention")
+    q = torch.randn(1, 16, 16, 128, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(1, 4, 4096, 128, device="xpu", dtype=q.dtype)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([4096], device="xpu", dtype=torch.int64)
+    def call():
+        return ck.flash_attention_decode_gqa(q, k, v, lengths, True, True)
+    call(); call(); torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        out, lse = call()
+    for length in (0, 7, 4096, 8193, 32):
+        lengths.fill_(length)
+        graph.replay(); torch.xpu.synchronize()
+        expected, expected_lse = flash._decode_gqa_torch(q, k, v, lengths, True)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(lse, expected_lse, rtol=0, atol=0)
+    graphs = []
+    def backend(gm, inputs):
+        graphs.append(gm.code)
+        return gm.forward
+    compiled = torch.compile(ck.flash_attention_decode_gqa, backend=backend, fullgraph=True)
+    actual, actual_lse = compiled(q, k, v, lengths, True, True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_lse, expected_lse, rtol=0, atol=0)
+    assert "omni_xpu.kitchen_decode_attention" not in graphs[-1]
+    with ck.use_backend("xpu"):
+        compiled_out, compiled_lse = compiled(q, k, v, lengths, True, True)
+    assert "omni_xpu.kitchen_decode_attention" in graphs[-1]
+    torch.testing.assert_close(compiled_out, expected, rtol=.01, atol=.003)
+    torch.testing.assert_close(compiled_lse, expected_lse, rtol=1e-4, atol=.001)
+    calls = []
+    native = native_xpu.decode_attention
+    def tracked(query, *args):
+        calls.append(query.shape[2])
+        return native(query, *args)
+    monkeypatch.setattr(native_xpu, "decode_attention", tracked)
+    with ck.use_backend("xpu"):
+        native_out, native_lse = ck.flash_attention_decode_gqa(q, k, v, lengths, True, True)
+    assert calls == [8, 8]
+    torch.testing.assert_close(native_out, expected, rtol=.01, atol=.003)
+    torch.testing.assert_close(native_lse, expected_lse, rtol=1e-4, atol=.001)
+
+
+def test_gqa_compiled_policy_uses_actual_device(native_xpu):
+    names = [torch.xpu.get_device_name(index).lower() for index in range(torch.xpu.device_count())]
+    b70 = next((index for index, name in enumerate(names) if "b70" in name), None)
+    b60 = next((index for index, name in enumerate(names) if "b60" in name), None)
+    if b70 is None or b60 is None:
+        pytest.skip("requires B70 and B60 devices")
+    flash = importlib.import_module("comfy_kitchen.flash_attention")
+    executed = []
+    def backend(gm, inputs):
+        def run(*args):
+            executed.append(gm.code)
+            return gm.forward(*args)
+        return run
+    compiled = torch.compile(ck.flash_attention_decode_gqa, backend=backend, fullgraph=True)
+    for index, expect_native in ((b70, False), (b60, True), (b70, False)):
+        device = torch.device("xpu", index)
+        q = torch.randn(1, 16, 16, 128, device=device, dtype=torch.bfloat16)
+        k = torch.randn(1, 4, 4096, 128, device=device, dtype=q.dtype)
+        v = torch.randn_like(k)
+        lengths = torch.tensor([4096], device=device, dtype=torch.int64)
+        out, lse = compiled(q, k, v, lengths, True, True)
+        expected, expected_lse = flash._decode_gqa_torch(q, k, v, lengths, True)
+        torch.testing.assert_close(out, expected, rtol=.01, atol=.003)
+        torch.testing.assert_close(lse, expected_lse, rtol=1e-4, atol=.001)
+        assert ("omni_xpu.kitchen_decode_attention" in executed[-1]) == expect_native
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("rows", [1, 8, 16, 19])
+@pytest.mark.parametrize("causal", [False, True])
+def test_native_ring_public_route(native_ring_xpu, monkeypatch, dim, rows, causal):
+    from tests.test_flash_decode_ring import reference
+    flash = importlib.import_module("comfy_kitchen.flash_attention")
+    q = torch.randn(2, rows, 4, dim, device="xpu", dtype=torch.bfloat16).transpose(1, 2)
+    k = torch.randn(2, 2, 49, dim + 8, device="xpu", dtype=q.dtype)[..., :dim]
+    v = torch.randn_like(k)
+    calls = []
+    native = native_ring_xpu.decode_attention_window
+    def tracked(query, *args):
+        calls.append(query.shape[2])
+        return native(query, *args)
+    monkeypatch.setattr(native_ring_xpu, "decode_attention_window", tracked)
+    monkeypatch.setattr(flash, "_decode_gqa_torch", lambda *args: pytest.fail("unexpected fallback"))
+    for end in (0, 5, 25, 48, 49, 50, 127):
+        ends = [end, max(0, end - 3)]
+        lengths = torch.tensor(ends, device="xpu", dtype=torch.int64)
+        out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, True, causal, 25)
+        expected, expected_lse = reference(q, k, v, ends, 25, causal)
+        torch.testing.assert_close(out, expected, rtol=.01, atol=.003)
+        torch.testing.assert_close(lse, expected_lse, rtol=1e-4, atol=.001)
+    assert calls == [min(8, rows - start) for start in range(0, rows, 8)] * 7
+
+
+def test_native_ring_graph_and_compile(native_ring_xpu):
+    from tests.test_flash_decode_ring import reference
+    q = torch.randn(1, 4, 16, 128, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 49, 128, device="xpu", dtype=q.dtype)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([16], device="xpu", dtype=torch.int64)
+    def call():
+        return ck.flash_attention_decode_gqa(q, k, v, lengths, True, True, 25)
+    call(); call(); torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        out, lse = call()
+    for end in (0, 5, 25, 48, 49, 50, 127, 2**31 + 5, 17):
+        lengths.fill_(end)
+        graph.replay(); torch.xpu.synchronize()
+        expected, expected_lse = reference(q, k, v, [end], 25, True)
+        torch.testing.assert_close(out, expected, rtol=.01, atol=.003)
+        torch.testing.assert_close(lse, expected_lse, rtol=1e-4, atol=.001)
+    graphs = []
+    def backend(gm, inputs):
+        graphs.append(gm.code)
+        return gm.forward
+    compiled = torch.compile(ck.flash_attention_decode_gqa, backend=backend, fullgraph=True)
+    actual, actual_lse = compiled(q, k, v, lengths, True, True, 25)
+    torch.testing.assert_close(actual, expected, rtol=.01, atol=.003)
+    torch.testing.assert_close(actual_lse, expected_lse, rtol=1e-4, atol=.001)
+    assert any("omni_xpu.kitchen_decode_attention_window" in code for code in graphs)
 
 
 def test_native_cache_public_route(native_xpu):
